@@ -3,7 +3,7 @@ const { updateAttendanceBranches } = require('./attendance-branch-store.cjs');
 
 // These branches have dedicated authoritative APIs. In particular, NEVER
 // replace a legacy inline frozen payroll snapshot with its compact projection.
-const PROTECTED_FIELDS = ['employees', 'leaveRecords', 'workSchedules', 'lockedPeriods', 'payrollOverrides', 'fineWaivers'];
+const PROTECTED_FIELDS = ['employees', 'leaveRecords', 'workSchedules', 'lockedPeriods', 'payrollOverrides', 'fineWaivers', 'payslipConfirmations'];
 
 async function saveAttendanceAutosave(client, incoming, { parsePatches, applyPatches, mergeLedger }) {
   if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {

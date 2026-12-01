@@ -1,16 +1,17 @@
 import { useState, useMemo, useCallback, useRef, useEffect, useTransition, forwardRef, useImperativeHandle, cloneElement, isValidElement } from 'react';
 import AttendancePackingChart from '../components/AttendancePackingChart';
-import SalesBonusSettingsModal from '../components/SalesBonusSettingsModal';
 import { fineBulkSelectionKey, fineBulkDeleteItem, applyBulkFineDeletions } from '../lib/attendanceFineBulkDelete';
 import { groupPayslipFines } from '../lib/payslipFineGroups';
 import { accruedBonusItems, summarizeBonusItems } from '../lib/payrollBonusBreakdown';
+import { buildPayslipSummary } from '../lib/payslipSummary';
+import { applyBonusDecisions, bonusRecordLineKey, describeBonusDecision, HOLD_AUTO_DEDUCT_GRACE_DAYS, holdAutoDeductAt, isOpenHold, overlayCurrentDecisions, PACKING_LINE_KEY, SALES_LINE_KEY, type BonusDecisionMap, type DecidedBonusLine } from '../lib/payrollBonusDecisions';
 import { isApprovedDayOff, isExcusedDailyWorkFine, dailyFineWorkDate } from '../../electron/attendance-workday-policy.mjs';
 import { awaitPackingRequest, packingRequestIdentity } from '../lib/packingRequest';
 import { Medal } from '@phosphor-icons/react';
 import { useCurrentUser } from '../lib/hooks/useCurrentUser';
 import { useAuth } from '../contexts/AuthContext';
 import { usePageHeader } from '../contexts/PageHeaderContext';
-import type { AttendanceRewardSummary } from '../types/electron';
+import type { PayslipConfirmation, AttendanceRewardSummary } from '../types/electron';
 import {
     VAT_FIRST_FINE_AFTER_DAYS,
     VAT_FINE_POLICY_EFFECTIVE_AT,
@@ -54,6 +55,7 @@ import {
     Drawer,
     Spin,
     DatePicker,
+    Checkbox,
     Collapse,
     Popover,
     Radio,
@@ -942,8 +944,10 @@ const getPackingLevelOption = (commission: PackingCommissionConfig, key: string)
 // === Điều chỉnh lương thủ công (Admin) ===
 // Key = `${empId}_${YYYY-MM}` ví dụ: "3_2026-04"
 interface PayrollOverride {
-    salesBonusEligible?: boolean; // Đối tượng nhận thưởng doanh thu của tháng
-    packingIncomeEligible?: boolean; // Đối tượng nhận thu nhập đóng gói của tháng
+    // Cài đặt người nhận cũ — không còn áp dụng, chỉ giữ để đọc dữ liệu cũ.
+    salesBonusEligible?: boolean;
+    packingIncomeEligible?: boolean;
+    bonusDecisions?: BonusDecisionMap; // Trả / Tạm giữ / Trừ từng khoản thưởng của tháng
     extraShifts?: number;   // Thêm ca thủ công (cộng vào số ca điểm danh)
     extraAdjust?: number;   // Điều chỉnh tiền thêm (+/-)
     adjustNote?: string;    // Ghi chú điều chỉnh
@@ -1780,7 +1784,6 @@ function calculatePayroll(
         // === Tính thu nhập đóng gói CÁ NHÂN bằng match linh hoạt ===
         const packingAggregate = packingByEmployee.get(emp.id);
         const calculatedPackIncome = packingAggregate?.income || 0;
-        const packIncome = ov?.packingIncomeEligible === false ? 0 : calculatedPackIncome;
         const packOrderCount = packingAggregate?.orderCount || 0;
         const packTotalUnits = packingAggregate?.units || 0;
         const packBreakdown = packingAggregate?.breakdown || {};
@@ -1796,17 +1799,30 @@ function calculatePayroll(
         const fineShare = 0;
 
         // Keep in step with accruedBonusItems, which lists these same records in the overview.
-        const mBonus = bonusesData.filter(b => b.empId === emp.id && isAccruedDuringEmployment(b)).reduce((sum, b) => sum + b.amount, 0);
-        const salesBonus = emp.type === 'Official'
-            && ov?.salesBonusEligible !== false
+        const empBonusRecords = bonusesData.filter(b => b.empId === emp.id && isAccruedDuringEmployment(b));
+        const grossSalesBonus = emp.type === 'Official'
             && (!employmentEnd || employmentEnd.isAfter(dayjs(`${yearNum}-${monthNum}-${daysInPayrollMonth}`), 'day'))
             ? Math.max(0, Math.round(salesBonusAmount))
             : 0;
+        // Admin Trả / Tạm giữ / Trừ decisions per bonus line (made before lock).
+        const bonusDecision = applyBonusDecisions([
+            { key: PACKING_LINE_KEY, label: 'Lương năng suất (Đóng gói)', amount: calculatedPackIncome },
+            { key: SALES_LINE_KEY, label: 'Thưởng doanh số', amount: grossSalesBonus },
+            ...empBonusRecords.map(b => ({ key: bonusRecordLineKey(b.id), label: b.type || 'Thưởng', amount: b.amount })),
+        ], ov?.bonusDecisions);
+        const paidByKey = new Map(bonusDecision.lines.map(line => [line.key, line.paid]));
+        const packIncome = paidByKey.get(PACKING_LINE_KEY) || 0;
+        const salesBonus = paidByKey.get(SALES_LINE_KEY) || 0;
+        const mBonus = empBonusRecords.reduce((sum, b) => sum + (paidByKey.get(bonusRecordLineKey(b.id)) || 0), 0);
         const totalBonus = mBonus + salesBonus;
+        const bonusLines = bonusDecision.lines.filter(line => line.amount !== 0);
+        const heldBonus = bonusDecision.held;
+        const deductedBonus = bonusDecision.deducted;
         const finalSalary = salaryBase + packIncome + totalBonus - myFines - leaveDeduction + extraAdjust;
         return {
             ...emp, shifts, absentDays, salaryBase, packIncome, totalPackValue_100,
             fineShare, mBonus, salesBonus, myFines, totalBonus, finalSalary, leaveDeduction,
+            bonusLines, heldBonus, deductedBonus,
             packOrderCount, packTotalUnits, packBreakdown,
             // Giá trị gốc (auto) để so sánh trên UI
             autoShifts, autoSalaryBase, autoPackIncome,
@@ -3702,6 +3718,14 @@ export default function Attendance() {
     const [configModalOpen, setConfigModalOpen] = useState(false);
     const [activeConfigTab, setActiveConfigTab] = useState('rules');
     const [payslipModal, setPayslipModal] = useState<any>(null);
+    // false = Xem chi tiết (read-only preview, exactly what the employee gets);
+    // true = Sửa phiếu lương (admin Trả / Tạm giữ / Trừ controls).
+    const [payslipEditMode, setPayslipEditMode] = useState(false);
+    // "Xác nhận đúng lương": employee confirmations of locked payslips, keyed `${empId}_${YYYY-MM}`.
+    const [payslipConfirmations, setPayslipConfirmations] = useState<Record<string, PayslipConfirmation>>({});
+    const [confirmingPayslip, setConfirmingPayslip] = useState(false);
+    // Which summary lines (A / B / C) are expanded at the end of the payslip.
+    const [payslipSummaryOpen, setPayslipSummaryOpen] = useState<Record<string, boolean>>({});
     const [pdfExporting, setPdfExporting] = useState(false);
     const [payslipPdfDetailOpen, setPayslipPdfDetailOpen] = useState(false);
     const [bonusDetailRow, setBonusDetailRow] = useState<any>(null);
@@ -3806,6 +3830,8 @@ export default function Attendance() {
             throw new Error(`Không tạo phiếu cho ${data.name}: nội dung đang hiển thị không khớp đúng nhân viên.`);
         }
         const el = source.cloneNode(true) as HTMLElement;
+        // Admin controls (Trả / Tạm giữ / Trừ) never belong on an exported payslip.
+        el.querySelectorAll('.ps-admin-only').forEach(node => node.remove());
         el.classList.add('ps-print-view-detail', 'ps-inv-redesign');
         el.style.cssText = [
             'display:block!important',
@@ -4162,8 +4188,6 @@ export default function Attendance() {
     const [salesBonusReadyKey, setSalesBonusReadyKey] = useState('');
     const [salesBonusLoading, setSalesBonusLoading] = useState(false);
     const [salesBonusError, setSalesBonusError] = useState('');
-    const [salesBonusSettingsOpen, setSalesBonusSettingsOpen] = useState(false);
-    const [packingIncomeSettingsOpen, setPackingIncomeSettingsOpen] = useState(false);
     const salesBonusRequestRef = useRef('');
 
     // === State cho quỹ + audit ===
@@ -4441,6 +4465,7 @@ export default function Attendance() {
                 setLockedPeriods(d.lockedPeriods);
             }
             if (d.payrollOverrides) setPayrollOverrides(d.payrollOverrides);
+            if (d.payslipConfirmations && typeof d.payslipConfirmations === 'object') setPayslipConfirmations(d.payslipConfirmations);
             if (d.gmailSentLog) setGmailSentLog(d.gmailSentLog);
             if (Array.isArray(d.leaveRecords)) setLeaveRecords(d.leaveRecords);
             if (Array.isArray(d.workSchedules)) setWorkSchedules(d.workSchedules);
@@ -6692,7 +6717,12 @@ export default function Attendance() {
     ), [employees, employmentEndDates]);
 
     const payrollData = useMemo(() => {
-        if (lockedPayrollSnapshot?.rows) return lockedPayrollSnapshot.rows;
+        if (lockedPayrollSnapshot?.rows) {
+            const lockedPeriodKey = overviewDateRange[0].format('YYYY-MM');
+            return lockedPayrollSnapshot.rows.map((row: any) => Array.isArray(row.bonusLines)
+                ? { ...row, bonusLines: overlayCurrentDecisions(row.bonusLines, payrollOverrides[`${row.id}_${lockedPeriodKey}`]?.bonusDecisions) }
+                : row);
+        }
         const startedAt = performance.now();
         // Calculate with the sources already available instead of replacing
         // every money cell with a zero placeholder until the slowest source
@@ -7369,6 +7399,143 @@ const openConfigModal = () => {
         setConfigModalOpen(true);
     };
 
+    const isDateInLockedPeriod = (date: dayjs.Dayjs) => lockedPeriods.some(period =>
+        !date.isBefore(dayjs(period.start), 'day') && !date.isAfter(dayjs(period.end), 'day'));
+    // New bonuses default to today, or to the last day of an older open period being viewed.
+    const defaultBonusDate = () => {
+        const today = dayjs();
+        return today.isAfter(overviewDateRange[1], 'day') ? overviewDateRange[1].startOf('day') : today;
+    };
+    // Trả / Tạm giữ / Trừ one payroll bonus line. Saved by its own IPC so the
+    // whole attendance document is never rewritten for a single decision.
+    const [selectedBonusLines, setSelectedBonusLines] = useState<{ empId: number; keys: string[] }>({ empId: 0, keys: [] });
+    const submitBonusDecision = async (empId: number, lineKeys: string[], op: 'pay' | 'hold' | 'deduct' | 'release' | 'forfeit',
+        extra: { reason?: string; deadline?: string; lineInfo?: Record<string, { amount: number; label?: string }> } = {}, periodKey = overviewDateRange[0].format('YYYY-MM')) => {
+        if (!isAdmin) { message.error('Chỉ Admin được xử lý khoản thưởng.'); return false; }
+        // Settling a hold (Trả lại / Trừ) stays allowed after the month is locked.
+        const settlesHold = op === 'release' || op === 'forfeit';
+        if (!settlesHold && checkLocked()) return false;
+        const api = window.electronAPI?.attendance;
+        if (!api?.updateBonusDecision) { message.error('Vui lòng đóng/mở lại ứng dụng để cập nhật chức năng xử lý thưởng.'); return false; }
+        const response = await api.updateBonusDecision({ empId, periodKey, lineKeys, op, ...extra });
+        if (!response?.success || !response.data?.payrollOverrides) {
+            message.error(response?.error || 'Không lưu được xử lý khoản thưởng.');
+            return false;
+        }
+        const nextOverrides = response.data.payrollOverrides as Record<string, PayrollOverride>;
+        attendanceInitialDataCache = null;
+        setPayrollOverrides(nextOverrides);
+        if (latestSnapshotRef.current) latestSnapshotRef.current = { ...(latestSnapshotRef.current as Record<string, any>), payrollOverrides: nextOverrides };
+        const count = lineKeys.length > 1 ? `${lineKeys.length} khoản` : 'khoản thưởng';
+        message.success({ pay: `Đã chuyển ${count} về Trả.`, hold: `Đã tạm giữ ${count}.`, deduct: `Đã trừ ${count}.`, release: `Đã trả lại ${count} tạm giữ.`, forfeit: `Đã trừ hẳn ${count} tạm giữ.` }[op]);
+        setSelectedBonusLines({ empId: 0, keys: [] });
+        return true;
+    };
+    type BonusPick = { key: string; label: string; amount: number };
+    const bonusPickList = (items: BonusPick[]) => items.length > 1 ? (
+        <ul style={{ paddingLeft: 18, margin: '0 0 10px', maxHeight: 160, overflowY: 'auto' }}>
+            {items.map(item => <li key={item.key}>{item.label}: <b>{fmt(item.amount)}</b></li>)}
+        </ul>
+    ) : null;
+    const bonusPickTitle = (verb: string, items: BonusPick[]) => items.length > 1 ? `${verb} ${items.length} khoản thưởng` : `${verb}: ${items[0]?.label || ''}`;
+    const askBonusDecision = (empId: number, items: BonusPick[], op: 'hold' | 'deduct') => {
+        if (!items.length) return;
+        let reason = '';
+        let deadline = dayjs().add(2, 'day');
+        const total = items.reduce((sum, item) => sum + item.amount, 0);
+        Modal.confirm({
+            title: bonusPickTitle(op === 'hold' ? 'Tạm giữ' : 'Trừ', items),
+            icon: <ExclamationCircleOutlined style={{ color: op === 'hold' ? '#fa8c16' : '#ff4d4f' }} />,
+            width: 460,
+            content: (
+                <div style={{ paddingTop: 8 }}>
+                    {bonusPickList(items)}
+                    <div style={{ marginBottom: 10 }}>{items.length > 1 ? 'Tổng tiền' : 'Số tiền'}: <b>{fmt(total)}</b></div>
+                    <div style={{ marginBottom: 4 }}>Lý do{items.length > 1 ? ' (áp dụng cho tất cả)' : ''} <span style={{ color: '#ff4d4f' }}>*</span></div>
+                    <Input.TextArea autoFocus rows={2} maxLength={300} placeholder={op === 'hold' ? 'VD: Chưa hoàn thành kiểm kho khu B' : 'VD: Không hoàn thành tốt công việc'}
+                        onChange={event => { reason = event.target.value; }} />
+                    {op === 'hold' && <>
+                        <div style={{ margin: '10px 0 4px' }}>Hạn hoàn thành <span style={{ color: '#ff4d4f' }}>*</span></div>
+                        <DatePicker style={{ width: '100%' }} format="DD/MM/YYYY" allowClear={false} defaultValue={deadline}
+                            disabledDate={current => Boolean(current) && current.isBefore(dayjs(), 'day')}
+                            onChange={value => { if (value) deadline = value; }} />
+                        <div style={{ marginTop: 6, fontSize: 12, color: '#8c8c8c' }}>Quá hạn 5 ngày mà chưa xử lý thì khoản này tự động Trừ. Khi chốt kỳ, khoản chưa xử lý chuyển thành công nợ tạm giữ.</div>
+                    </>}
+                </div>
+            ),
+            okText: op === 'hold' ? 'Tạm giữ' : 'Trừ',
+            okButtonProps: { danger: op === 'deduct' },
+            cancelText: 'Hủy',
+            onOk: async () => {
+                if (!reason.trim()) { message.error('Cần nhập lý do.'); throw new Error('missing reason'); }
+                const ok = await submitBonusDecision(empId, items.map(item => item.key), op, {
+                    reason: reason.trim(),
+                    ...(op === 'hold' ? { deadline: deadline.format('YYYY-MM-DD'), lineInfo: Object.fromEntries(items.map(item => [item.key, { amount: item.amount, label: item.label }])) } : {}),
+                });
+                if (!ok) throw new Error('save failed');
+            },
+        });
+    };
+    const confirmBonusResolution = (empId: number, items: BonusPick[], op: 'release' | 'forfeit' | 'pay', periodKey?: string, afterLock = false) => {
+        if (!items.length) return;
+        const total = items.reduce((sum, item) => sum + item.amount, 0);
+        const copy = {
+            release: afterLock
+                ? { verb: 'Trả lại', text: `Nhân viên đã hoàn thành. Xác nhận đã/ sẽ chuyển khoản riêng ${fmt(total)} cho nhân viên? Công nợ tạm giữ này sẽ về 0.`, ok: 'Trả lại' }
+                : { verb: 'Trả lại', text: `Nhân viên đã hoàn thành. Trả lại ${fmt(total)} vào lương kỳ này?`, ok: 'Trả lại' },
+            forfeit: afterLock
+                ? { verb: 'Trừ', text: `Không hoàn thành. Trừ hẳn ${fmt(total)}? Công nợ tạm giữ này sẽ về 0.`, ok: 'Trừ' }
+                : { verb: 'Trừ hẳn', text: `Không đạt. Trừ hẳn ${fmt(total)} khỏi lương kỳ này?`, ok: 'Trừ hẳn' },
+            pay: { verb: 'Bỏ xử lý', text: `Các khoản này sẽ được trả đầy đủ ${fmt(total)}.`, ok: 'Trả đầy đủ' },
+        }[op];
+        Modal.confirm({
+            title: bonusPickTitle(copy.verb, items),
+            content: <div>{bonusPickList(items)}{copy.text}</div>,
+            okText: copy.ok, okButtonProps: { danger: op === 'forfeit' }, cancelText: 'Hủy',
+            onOk: async () => { if (!(await submitBonusDecision(empId, items.map(item => item.key), op, {}, periodKey))) throw new Error('save failed'); },
+        });
+    };
+    // Valid only for the current lock (start|end) and the same final amount.
+    const payslipConfirmationState = (row: any): { state: 'none' | 'confirmed' | 'stale'; record?: PayslipConfirmation } => {
+        if (!row || !currentLockedPeriod) return { state: 'none' };
+        const record = payslipConfirmations[`${row.id}_${overviewDateRange[0].format('YYYY-MM')}`];
+        if (!record) return { state: 'none' };
+        const sameLock = record.lockedAt === `${currentLockedPeriod.start}|${currentLockedPeriod.end}`;
+        const sameAmount = Math.round(Number(record.finalSalary)) === Math.round(Number(row.finalSalary) || 0);
+        return { state: sameLock && sameAmount ? 'confirmed' : 'stale', record };
+    };
+    const confirmOwnPayslip = (row: any, heldAmount: number) => {
+        const periodLabel = overviewDateRange[0].format('MM/YYYY');
+        Modal.confirm({
+            title: 'Xác nhận đúng lương',
+            icon: <CheckCircleOutlined style={{ color: '#0ca574' }} />,
+            content: (
+                <div>
+                    <p>Tôi xác nhận số tiền thực nhận tháng {periodLabel} là <b>{fmt(row.finalSalary || 0)}</b> là đúng.</p>
+                    {heldAmount > 0 && <p style={{ color: '#ad6800', margin: 0 }}>Đang tạm giữ {fmt(heldAmount)}, xử lý riêng theo hạn hoàn thành.</p>}
+                </div>
+            ),
+            okText: 'Xác nhận',
+            cancelText: 'Hủy',
+            onOk: async () => {
+                const api = window.electronAPI?.attendance;
+                if (!api?.confirmPayslip) { message.error('Vui lòng đóng/mở lại ứng dụng để cập nhật chức năng xác nhận lương.'); throw new Error('missing api'); }
+                setConfirmingPayslip(true);
+                try {
+                    const response = await api.confirmPayslip({ periodKey: overviewDateRange[0].format('YYYY-MM'), finalSalary: Number(row.finalSalary) || 0 });
+                    if (!response?.success || !response.data?.payslipConfirmations) {
+                        message.error(response?.error || 'Không lưu được xác nhận lương.');
+                        throw new Error('save failed');
+                    }
+                    attendanceInitialDataCache = null;
+                    setPayslipConfirmations(response.data.payslipConfirmations);
+                    message.success('Đã xác nhận đúng lương.');
+                } finally {
+                    setConfirmingPayslip(false);
+                }
+            },
+        });
+    };
     const checkLocked = (): boolean => {
         if (isCurrentPeriodLocked) {
             message.error('Kỳ này đã bị khóa. Cần mở khóa kỳ lương trước khi chỉnh sửa.');
@@ -7412,6 +7579,27 @@ const openConfigModal = () => {
             const isOvertimeBonus = values.bonusKind === 'overtime';
             const bonusType = isOvertimeBonus ? 'Thưởng tăng ca' : 'Thưởng lẻ (Admin)';
             const amount = Math.round(Number(values.amount) || 0);
+            const pickedDay = dayjs(values.bonusDate);
+            if (!pickedDay.isValid()) { message.error('Chọn ngày thưởng.'); return; }
+            if (isDateInLockedPeriod(pickedDay)) {
+                message.error('Ngày thưởng nằm trong kỳ lương đã khóa. Chọn ngày khác hoặc mở khóa kỳ đó trước.');
+                return;
+            }
+            if (editingBonus?.date && dayjs(editingBonus.date).isValid() && isDateInLockedPeriod(dayjs(editingBonus.date))) {
+                message.error('Khoản thưởng này thuộc kỳ lương đã khóa, không thể chuyển sang ngày khác.');
+                return;
+            }
+            // Keep the stored timestamp when the day is unchanged; otherwise store
+            // midday local time so no timezone shift moves it to another day.
+            const previousDate = editingBonus?.date && dayjs(editingBonus.date).isValid() ? dayjs(editingBonus.date) : null;
+            const bonusDate = previousDate && previousDate.isSame(pickedDay, 'day')
+                ? editingBonus!.date!
+                : pickedDay.isSame(dayjs(), 'day') && !editingBonus
+                    ? new Date().toISOString()
+                    : pickedDay.hour(12).minute(0).second(0).millisecond(0).toISOString();
+            if (dayjs(bonusDate).isBefore(overviewDateRange[0], 'day') || dayjs(bonusDate).isAfter(overviewDateRange[1], 'day')) {
+                message.info(`Khoản thưởng này sẽ tính vào lương tháng ${dayjs(bonusDate).format('MM/YYYY')}.`);
+            }
             const overtimeFields = isOvertimeBonus ? {
                 overtimeHours: Number(values.overtimeHours) || 0,
                 overtimeRate: OVERTIME_NEXT_HOUR_RATE,
@@ -7421,7 +7609,7 @@ const openConfigModal = () => {
             };
             if (editingBonus) {
                 const before = { ...editingBonus };
-                const updated: BonusRecord = { ...editingBonus, empId: values.empId, type: bonusType, detail: values.detail, amount, ...overtimeFields };
+                const updated: BonusRecord = { ...editingBonus, empId: values.empId, type: bonusType, detail: values.detail, amount, date: bonusDate, ...overtimeFields };
                 setExtraBonuses(prev => prev.map(b => b.id === editingBonus.id ? updated : b));
                 setBonusAuditLog(prev => [...prev, {
                     id: 'log-' + Date.now(),
@@ -7443,7 +7631,7 @@ const openConfigModal = () => {
                     type: bonusType,
                     detail: values.detail,
                     amount,
-                    date: new Date().toISOString(),
+                    date: bonusDate,
                     createdBy: fineAuditActor.username,
                     createdByName: fineAuditActor.displayName,
                     ...overtimeFields,
@@ -7465,7 +7653,7 @@ const openConfigModal = () => {
             setEditingBonus(null);
             bonusForm.resetFields();
         });
-    }, [bonusForm, editingBonus, employees, canManageBonuses, fineAuditActor]);
+    }, [bonusForm, editingBonus, employees, canManageBonuses, fineAuditActor, lockedPeriods, overviewDateRange]);
 
     const handleDeleteBonus = useCallback((bonus: BonusRecord) => {
         if (!canManageBonuses) {
@@ -8076,17 +8264,41 @@ const openConfigModal = () => {
             message.warning('Kỳ này đã được chốt rồi!');
             return;
         }
+        const pendingHolds = payrollData.flatMap((row: any) => (Array.isArray(row.bonusLines) ? row.bonusLines as DecidedBonusLine[] : [])
+            .filter(line => line.status === 'hold')
+            .map(line => ({ name: row.name as string, line })));
         const startStr = overviewDateRange[0].format('DD/MM/YYYY');
         const endStr = overviewDateRange[1].format('DD/MM/YYYY');
+        // Holds no longer block the lock: employees are paid E now and each
+        // open hold becomes a công nợ tạm giữ settled later (Trả lại / Trừ).
+        const heldTotal = pendingHolds.reduce((sum, item) => sum + item.line.amount, 0);
+        const heldByEmployee = [...pendingHolds.reduce((groups, { name, line }) => {
+            const group = groups.get(name) || { name, total: 0, count: 0, deadline: '' };
+            group.total += line.amount;
+            group.count += 1;
+            const deadline = String(line.decision?.deadline || '');
+            if (deadline && (!group.deadline || deadline < group.deadline)) group.deadline = deadline;
+            return groups.set(name, group);
+        }, new Map<string, { name: string; total: number; count: number; deadline: string }>()).values()];
         Modal.confirm({
             title: 'Xác nhận chốt bảng lương',
+            width: pendingHolds.length ? 540 : undefined,
             content: (
                 <div>
                     <p>Xác nhận chốt và khóa bảng lương kỳ <strong>{startStr} — {endStr}</strong>?</p>
+                    {pendingHolds.length > 0 && (
+                        <div style={{ margin: '0 0 12px', padding: '10px 12px', border: '1px solid #ffe58f', background: '#fffbe6', borderRadius: 8 }}>
+                            <div style={{ marginBottom: 6 }}>Còn <b>{pendingHolds.length} khoản tạm giữ · {fmt(heldTotal)}</b>:</div>
+                            <ul style={{ paddingLeft: 18, margin: '0 0 6px' }}>
+                                {heldByEmployee.map(group => <li key={group.name}>{group.name}: <b>{fmt(group.total)}</b> ({group.count} khoản{group.deadline ? `, hạn ${dayjs(group.deadline).format('DD/MM/YYYY')}` : ''})</li>)}
+                            </ul>
+                            <div style={{ fontSize: 13, color: '#6b5100' }}>Nhân viên được thanh toán ngay phần thực lĩnh. Khoản tạm giữ chuyển thành <b>công nợ tạm giữ</b>, xử lý sau bằng Trả lại (chuyển khoản riêng) hoặc Trừ.</div>
+                        </div>
+                    )}
                     <p style={{ color: '#ff4d4f', fontSize: 13 }}>Sau khi chốt, dữ liệu kỳ này sẽ bị khóa. Admin cần mở khóa trước khi chỉnh sửa.</p>
                 </div>
             ),
-            okText: 'Chốt & Khóa',
+            okText: pendingHolds.length ? 'Chốt & ghi nợ tạm giữ' : 'Chốt & Khóa',
             cancelText: 'Hủy',
             okType: 'primary',
             onOk: async () => {
@@ -8308,49 +8520,66 @@ const openConfigModal = () => {
                     <div className="att-staff-popover-action"><EyeOutlined /> Xem phiếu lương chi tiết bên dưới</div>
                 </div>
             );
-            const rows = [
+            // Same A + B − C − D = E split as the payslip summary.
+            const staffSummary = buildPayslipSummary(employee);
+            const fineLabel = (fine: FineRecord) => `${(isCurrentPeriodLocked ? fine.date : finePeriodDate(fine)) ? dayjs(isCurrentPeriodLocked ? fine.date : finePeriodDate(fine)).format('DD/MM') : 'Không ngày'} · ${fine.type || 'Phạt'}${fine.detail ? ` · ${isCurrentPeriodLocked ? fine.detail : fineDisplayDetail(fine)}` : ''}`;
+            const rows: Array<{ letter: string; label: string; note: string; value: number; positive: boolean; hold?: boolean; ready: boolean; items: Array<{ label: string; amount: number }> }> = [
                 {
+                    letter: 'A',
                     label: 'Lương cơ bản',
                     note: employee.type === 'Seasonal' ? `${employee.shifts || 0} ca đã ghi nhận` : 'Theo mức lương tháng',
-                    value: employee.salaryBase || 0,
+                    value: staffSummary.base,
                     positive: true,
                     ready: isBaseSalaryAmountReady(employee),
-                    items: [{ label: 'Lương cơ bản', amount: employee.salaryBase || 0 }],
+                    items: [{ label: 'Lương cơ bản', amount: staffSummary.base }],
                 },
                 {
-                    label: 'Thưởng đóng gói',
-                    note: `${employee.packTotalUnits || 0} gói · ${employee.packOrderCount || 0} đơn · tính theo mức độ đóng gói`,
-                    value: employee.packIncome || 0,
+                    letter: 'B',
+                    label: 'Thưởng',
+                    note: staffSummary.bonusItems.length
+                        ? staffSummary.bonusItems.map(item => item.count > 1 ? `${item.label} (${item.count} lần)` : item.label).join(' · ')
+                        : 'Không có thưởng trong kỳ',
+                    value: staffSummary.bonusTotal,
                     positive: true,
-                    ready: isPackingAmountReady,
-                    items: [{ label: `${employee.packTotalUnits || 0} gói đóng gói`, amount: employee.packIncome || 0 }],
+                    ready: isPackingAmountReady && isBonusAmountReady,
+                    items: staffSummary.bonusItems.map(item => ({ label: item.count > 1 ? `${item.label} (${item.count} lần)` : item.label, amount: item.amount })),
                 },
                 {
-                    label: 'Thưởng khác',
-                    note: employeeBonuses.length > 0 ? `${employeeBonuses.length} khoản thưởng trong kỳ` : 'Không có thưởng khác',
-                    value: employee.totalBonus || 0,
-                    positive: true,
+                    letter: 'C',
+                    label: 'Phạt / khấu trừ',
+                    note: [
+                        employeeFines.length > 0 ? `${employeeFines.length} khoản phạt` : '',
+                        employee.leaveDeduction > 0 ? `nghỉ ${employee.absentDays || 0} ngày/ca` : '',
+                        staffSummary.deductedItems.length > 0 ? `${staffSummary.deductedItems.length} khoản thưởng bị trừ` : '',
+                    ].filter(Boolean).join(' · ') || 'Không có khấu trừ',
+                    value: staffSummary.deductionTotal,
+                    positive: false,
+                    ready: isFineAmountReady && isLeaveAmountReady,
+                    items: [
+                        ...employeeFines.map(fine => ({ label: fineLabel(fine), amount: fine.amount || 0 })),
+                        ...staffSummary.otherDeductions.map(item => ({ label: item.label, amount: item.amount })),
+                        ...staffSummary.deductedItems.map(item => ({ label: `Thưởng bị trừ: ${item.label}${item.note ? ` · ${item.note}` : ''}`, amount: item.amount })),
+                    ],
+                },
+                {
+                    letter: 'D',
+                    label: 'Tạm giữ',
+                    note: (() => {
+                        const open = staffSummary.heldItems.filter(item => item.state === 'open' || item.state === 'overdue');
+                        const released = staffSummary.heldItems.filter(item => item.state === 'released');
+                        const deducted = staffSummary.heldItems.filter(item => item.state === 'deducted');
+                        if (!staffSummary.heldItems.length) return 'Không có khoản tạm giữ';
+                        return [
+                            open.length ? `Công ty đang tạm giữ ${fmt(open.reduce((sum, item) => sum + item.amount, 0))} — hoàn thành để được nhận` : '',
+                            released.length ? `Đã trả lại riêng ${fmt(released.reduce((sum, item) => sum + item.amount, 0))}` : '',
+                            deducted.length ? `Đã trừ ${fmt(deducted.reduce((sum, item) => sum + item.amount, 0))}` : '',
+                        ].filter(Boolean).join(' · ');
+                    })(),
+                    value: staffSummary.held,
+                    positive: false,
+                    hold: true,
                     ready: isBonusAmountReady,
-                    items: employeeBonuses.map(bonus => ({ label: `${bonus.type || 'Thưởng'}${bonus.detail ? ` · ${bonus.detail}` : ''}`, amount: bonus.amount || 0 })),
-                },
-                {
-                    label: 'Khấu trừ phạt',
-                    note: employeeFines.length > 0 ? `${employeeFines.length} khoản phạt trong kỳ` : 'Không có khấu trừ phạt',
-                    value: employee.myFines || 0,
-                    positive: false,
-                    ready: isFineAmountReady,
-                    items: employeeFines.map(fine => ({
-                        label: `${(isCurrentPeriodLocked ? fine.date : finePeriodDate(fine)) ? dayjs(isCurrentPeriodLocked ? fine.date : finePeriodDate(fine)).format('DD/MM') : 'Không ngày'} · ${fine.type || 'Phạt'}${fine.detail ? ` · ${isCurrentPeriodLocked ? fine.detail : fineDisplayDetail(fine)}` : ''}`,
-                        amount: fine.amount || 0,
-                    })),
-                },
-                {
-                    label: 'Khấu trừ nghỉ',
-                    note: employee.leaveDeduction > 0 ? `${employee.absentDays || 0} ngày/ca nghỉ đã tính` : 'Không có khoản trừ nghỉ',
-                    value: employee.leaveDeduction || 0,
-                    positive: false,
-                    ready: isLeaveAmountReady,
-                    items: employee.leaveDeduction > 0 ? [{ label: `${employee.absentDays || 0} ngày/ca nghỉ`, amount: employee.leaveDeduction || 0 }] : [],
+                    items: staffSummary.heldItems.map(item => ({ label: `${item.label}${item.note ? ` · ${item.note}` : ''}`, amount: item.amount })),
                 },
             ];
             return (
@@ -8445,12 +8674,12 @@ const openConfigModal = () => {
                                     <button
                                         key={row.label}
                                         type="button"
-                                        className={`att-staff-breakdown-row ${row.positive ? 'is-positive' : 'is-negative'}`}
+                                        className={`att-staff-breakdown-row ${row.positive ? 'is-positive' : 'is-negative'}${row.hold ? ' is-hold' : ''}`}
                                         onClick={() => setStaffBreakdownDetail(row)}
                                         aria-label={`Xem chi tiết ${row.label}`}
                                     >
                                         <div className="att-staff-row-copy">
-                                            <strong>{row.label}</strong>
+                                            <strong>{row.letter}. {row.label}</strong>
                                             <span>{row.note}</span>
                                         </div>
                                         <Tooltip title={row.ready ? undefined : 'Số tạm tính; hệ thống vẫn đang bổ sung dữ liệu nền'}>
@@ -8465,10 +8694,36 @@ const openConfigModal = () => {
                             </div>
 
                             <div className="att-staff-footer">
-                                <div className="att-staff-equation">
-                                    <span>{fmt(employee.salaryBase || 0)}</span><i>+</i><span className="is-positive">{fmt(employee.packIncome || 0)}</span><i>+</i><span className="is-positive">{fmt(employee.totalBonus || 0)}</span><i>−</i><span className="is-negative">{fmt((employee.myFines || 0) + (employee.leaveDeduction || 0))}</span><i>=</i><strong>{fmt(employee.finalSalary || 0)}</strong>
+                                <div className="att-staff-summary" aria-label="Tổng kết thực nhận">
+                                    {[
+                                        { letter: 'A', label: 'Lương cơ bản', value: fmt(staffSummary.base), tone: '' },
+                                        { letter: 'B', label: 'Thưởng', value: `+ ${fmt(staffSummary.bonusTotal)}`, tone: 'is-positive' },
+                                        { letter: 'C', label: 'Phạt / khấu trừ', value: `− ${fmt(staffSummary.deductionTotal)}`, tone: 'is-negative' },
+                                        { letter: 'D', label: 'Tạm giữ', value: `− ${fmt(staffSummary.held)}`, tone: 'is-hold' },
+                                    ].map(line => (
+                                        <div key={line.letter} className={`att-staff-summary-row ${line.tone}`}>
+                                            <b>{line.letter}</b><span>{line.label}</span><strong>{line.value}</strong>
+                                        </div>
+                                    ))}
+                                    <div className="att-staff-summary-row is-total">
+                                        <b>E</b><span>Thực nhận = A + B − C − D</span><strong>{fmt(employee.finalSalary || 0)}</strong>
+                                    </div>
                                 </div>
-                                <Button type="primary" icon={<FileTextOutlined />} disabled={!canOpenPayslip} onClick={() => { setPayslipPdfDetailOpen(true); setPayslipModal(employee); }}>Xem phiếu lương</Button>
+                                <div className="att-staff-footer-actions">
+                                    <Button type="primary" icon={<FileTextOutlined />} disabled={!canOpenPayslip} onClick={() => { setPayslipEditMode(false); setPayslipPdfDetailOpen(true); setPayslipModal(employee); }}>Xem phiếu lương</Button>
+                                    {(() => {
+                                        if (!isCurrentPeriodLocked) return <span className="att-staff-confirm-note">Chờ quản lý chốt lương để xác nhận</span>;
+                                        const confirmation = payslipConfirmationState(employee);
+                                        if (confirmation.state === 'confirmed') return <Tag color="success" icon={<CheckCircleOutlined />} className="att-staff-confirm-tag">Đã xác nhận {dayjs(confirmation.record!.confirmedAt).format('DD/MM HH:mm')}</Tag>;
+                                        const isOwnRow = matchesCurrentUserPayrollRow(employee);
+                                        return <Tooltip title={isOwnRow ? undefined : 'Chỉ chính nhân viên này mới xác nhận được phiếu lương của mình.'}>
+                                            <Button className="att-staff-confirm-btn" icon={<CheckCircleOutlined />} loading={confirmingPayslip} disabled={!isOwnRow || !isPayrollDataReady}
+                                                onClick={() => confirmOwnPayslip(employee, staffSummary.heldItems.filter(item => item.state === 'open' || item.state === 'overdue').reduce((sum, item) => sum + item.amount, 0))}>
+                                                {confirmation.state === 'stale' ? 'Xác nhận lại lương' : 'Xác nhận đúng lương'}
+                                            </Button>
+                                        </Tooltip>;
+                                    })()}
+                                </div>
                             </div>
                         </main>
                     </div>
@@ -8477,7 +8732,8 @@ const openConfigModal = () => {
                     open={Boolean(staffBreakdownDetail)}
                     title={staffBreakdownDetail ? `Chi tiết ${staffBreakdownDetail.label.toLowerCase()}` : 'Chi tiết'}
                     footer={null}
-                    width={520}
+                    width={760}
+                    className="att-staff-detail-modal"
                     centered
                     destroyOnHidden
                     onCancel={() => setStaffBreakdownDetail(null)}
@@ -8579,8 +8835,19 @@ const openConfigModal = () => {
                                 <Tooltip title={
                                     <div className="att-bonus-tip">
                                         {groups.map(group => <div key={group.type}><span>{group.type}{group.count > 1 ? ` (${group.count} lần)` : ''}</span><b>+{fmt(group.amount)}</b></div>)}
-                                        {r.salesBonus > 0 && <div><span>Thưởng doanh số {(activeSalesBonusSummary.rate * 100).toLocaleString('vi-VN')}%</span><b>+{fmt(r.salesBonus)}</b></div>}
-                                        {!groups.length && !(r.salesBonus > 0) && <div><span>Không có khoản thưởng trong kỳ</span></div>}
+                                        {(() => {
+                                            const lines: DecidedBonusLine[] = Array.isArray(r.bonusLines) ? r.bonusLines : [];
+                                            const sales = lines.find(line => line.key === SALES_LINE_KEY)?.amount ?? r.salesBonus;
+                                            const others = lines.filter(line => line.key !== PACKING_LINE_KEY);
+                                            const held = others.filter(line => line.status === 'hold').reduce((sum, line) => sum + line.amount, 0);
+                                            const deducted = others.filter(line => line.status === 'deduct').reduce((sum, line) => sum + line.amount, 0);
+                                            return <>
+                                                {sales > 0 && <div><span>Thưởng doanh số {(activeSalesBonusSummary.rate * 100).toLocaleString('vi-VN')}%</span><b>+{fmt(sales)}</b></div>}
+                                                {!groups.length && !(sales > 0) && <div><span>Không có khoản thưởng trong kỳ</span></div>}
+                                                {held > 0 && <div><span>Tạm giữ</span><b>-{fmt(held)}</b></div>}
+                                                {deducted > 0 && <div><span>Bị trừ</span><b>-{fmt(deducted)}</b></div>}
+                                            </>;
+                                        })()}
                                         <div className="att-bonus-tip-total"><span>Tổng</span><b>+{fmt(v)}</b></div>
                                         <small>Bấm để xem từng khoản</small>
                                     </div>
@@ -8606,12 +8873,32 @@ const openConfigModal = () => {
                         title: 'Tổng lương', dataIndex: 'finalSalary', key: 'final', align: 'right' as const, width: '12%', className: 'att-overview-cell att-overview-cell--final',
                         render: (v: number) => renderPayrollAmount(v, isPayrollDataReady),
                     },
+                    ...(isCurrentPeriodLocked ? [{
+                        title: `Xác nhận (${payrollData.filter((row: any) => payslipConfirmationState(row).state === 'confirmed').length}/${payrollData.length})`,
+                        key: 'confirm', align: 'center' as const, width: '12%', className: 'att-overview-cell',
+                        render: (_: any, record: any) => {
+                            const confirmation = payslipConfirmationState(record);
+                            if (confirmation.state === 'confirmed') return <Tag color="success" style={{ marginInlineEnd: 0 }}>Đã xác nhận {dayjs(confirmation.record!.confirmedAt).format('DD/MM HH:mm')}</Tag>;
+                            if (confirmation.state === 'stale') return <Tooltip title="Phiếu lương đã thay đổi sau lần xác nhận trước."><Tag color="warning" style={{ marginInlineEnd: 0 }}>Cần xác nhận lại</Tag></Tooltip>;
+                            return <Tag style={{ marginInlineEnd: 0 }}>Chưa xác nhận</Tag>;
+                        },
+                    }] : []),
                     {
                         title: 'Chi tiết', key: 'detail', align: 'center' as const, width: '15%', className: 'att-overview-cell att-overview-cell--action',
                         render: (_: any, record: any) => (
-                            <Button size="small" disabled={!canOpenPayslip} icon={<EyeOutlined />} onClick={() => { setPayslipPdfDetailOpen(true); setPayslipModal(record); }}>
-                                Xem chi tiết
-                            </Button>
+                            <Space size={4} wrap style={{ justifyContent: 'center' }}>
+                                <Button size="small" disabled={!canOpenPayslip} icon={<EyeOutlined />} onClick={() => { setPayslipEditMode(false); setPayslipPdfDetailOpen(true); setPayslipModal(record); }}>
+                                    Xem chi tiết
+                                </Button>
+                                {isAdmin && (
+                                    <Tooltip title={isCurrentPeriodLocked ? 'Kỳ đã khóa, không sửa được.' : !isPayrollDataReady ? 'Đang tổng hợp dữ liệu lương, vui lòng chờ.' : 'Trả / Tạm giữ / Trừ các khoản thưởng của phiếu này'}>
+                                        <Button size="small" disabled={!canOpenPayslip || isCurrentPeriodLocked || !isPayrollDataReady} icon={<EditOutlined />}
+                                            onClick={() => { setPayslipEditMode(true); setPayslipPdfDetailOpen(true); setPayslipModal(record); }}>
+                                            Sửa phiếu lương
+                                        </Button>
+                                    </Tooltip>
+                                )}
+                            </Space>
                         ),
                     },
                 ]}
@@ -8638,16 +8925,6 @@ const openConfigModal = () => {
     // TAB 2: ĐÓNG GÓI (TEAM)
     // ============================================
     const renderPackaging = () => {
-        const packingPeriodKey = packingDateRange[0].format('YYYY-MM');
-        const isSinglePackingMonth = packingDateRange[0].isSame(packingDateRange[1], 'month');
-        const isPackingMonthLocked = lockedPeriods.some(period =>
-            !dayjs(period.end).isBefore(packingDateRange[0].startOf('month'), 'day')
-            && !dayjs(period.start).isAfter(packingDateRange[0].endOf('month'), 'day'));
-        const isPackingOrderPayable = (order: PackingOrderLog) => {
-            const packers = employees.filter(employee => matchPacker(order.packer, employee));
-            return !packers.length || packers.some(employee =>
-                payrollOverrides[`${employee.id}_${dayjs(order.timestamp).format('YYYY-MM')}`]?.packingIncomeEligible !== false);
-        };
         const unitPrice = 20;
         const { orderLogs, tableRows, leaderboard, totalOrders, totalUnits, totalIncome } = packingDashboardData;
         // Compatibility aliases for the unreachable legacy layout kept below.
@@ -8706,30 +8983,6 @@ const openConfigModal = () => {
 
         return (
             <div className="packing-league">
-                {isAdmin && <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                    <Tooltip title={!isSinglePackingMonth ? 'Chọn khoảng ngày trong cùng một tháng để cài đặt người nhận.'
-                        : isPackingMonthLocked ? 'Mở khóa kỳ lương trước khi sửa người nhận thu nhập đóng gói.'
-                            : `Áp dụng cho tháng ${packingDateRange[0].format('MM/YYYY')}.`}>
-                        <Button icon={<SettingOutlined />} disabled={!isCoreSnapshotReady || !isSinglePackingMonth || isPackingMonthLocked}
-                            onClick={() => setPackingIncomeSettingsOpen(true)}>Cài đặt nhân viên nhận thu nhập</Button>
-                    </Tooltip>
-                </div>}
-                {isAdmin && <SalesBonusSettingsModal
-                    key={`packing-${packingPeriodKey}`}
-                    kind="packing"
-                    open={packingIncomeSettingsOpen && isSinglePackingMonth}
-                    periodKey={packingPeriodKey}
-                    eligibleEmployeeIds={visibleEmployees.filter(employee => employee.type === 'Official' || employee.type === 'Seasonal').map(employee => Number(employee.id))}
-                    onClose={() => setPackingIncomeSettingsOpen(false)}
-                    onSaved={(nextOverrides) => {
-                        attendanceInitialDataCache = null;
-                        setPayrollOverrides(nextOverrides as Record<string, PayrollOverride>);
-                        if (latestSnapshotRef.current) latestSnapshotRef.current = {
-                            ...(latestSnapshotRef.current as Record<string, any>), payrollOverrides: nextOverrides,
-                        };
-                        setPackingIncomeSettingsOpen(false);
-                    }}
-                />}
                 <section className="packing-duel" aria-label="Bảng đua số đơn đóng gói">
                     <header className="packing-duel__header">
                         <div className="packing-duel__title"><TrophyOutlined /><h3>Số đơn hàng</h3></div>
@@ -8821,7 +9074,7 @@ const openConfigModal = () => {
                                                 )}</div></div></td>
                                                 <td><strong className="packing-blue-number">{entry.orderCount}</strong><small> đơn</small></td>
                                                 <td><strong>{entry.units.toLocaleString('vi-VN')}</strong><small> SP</small></td>
-                                                <td><strong className="packing-income">{fmt(entry.income)}</strong>{isSinglePackingMonth && payrollOverrides[`${entry.id}_${packingPeriodKey}`]?.packingIncomeEligible === false && <small>Không nhận thu nhập tháng này</small>}</td>
+                                                <td><strong className="packing-income">{fmt(entry.income)}</strong></td>
                                                 <td><strong>{share}%</strong><div className="packing-meter"><i style={{ width: `${share}%` }} /></div></td>
                                                 <td><span className={entry.trend >= 0 ? 'packing-up' : 'packing-down'}>{entry.trend >= 0 ? <ArrowUpOutlined /> : <ArrowDownOutlined />} {entry.trend >= 0 ? '+' : '−'}{Math.abs(entry.trend)} đơn</span></td>
                                             </tr>;
@@ -8842,7 +9095,7 @@ const openConfigModal = () => {
                                 size="small"
                                 tableLayout="fixed"
                                 expandable={{
-                                    expandedRowRender: (record: PackingOrderLog) => <div className="packing-order-detail">{!isPackingOrderPayable(record) && <Alert type="info" message="Không tính thu nhập đóng gói theo cài đặt tháng. Chi tiết dưới đây giữ đơn giá và sản lượng gốc để đối chiếu." />}{record.items.map((item, index) => {
+                                    expandedRowRender: (record: PackingOrderLog) => <div className="packing-order-detail">{record.items.map((item, index) => {
                                         const effectiveCommission = getPackingCommissionAt(packingCommission, record.timestamp);
                                         const level = getPackingLevel(item, effectiveCommission);
                                         const levelMeta = getPackingLevelOption(effectiveCommission, level);
@@ -8874,7 +9127,7 @@ const openConfigModal = () => {
                                         const extraItems = Math.max(0, record.items.length - 1);
                                         return <div className="packing-product-summary"><Tooltip title={record.items.map(item => `${item.productName}${item.variant ? ` - ${item.variant}` : ''}`).join('\n')}><span>{productName}</span></Tooltip><small>{calcPacksFromItems(record.items, record.timestamp).toLocaleString('vi-VN')} SP{extraItems > 0 ? ` · +${extraItems} sản phẩm` : ''}</small></div>;
                                     } },
-                                    { title: 'Hoa hồng', width: 115, align: 'right' as const, render: (_: any, record: PackingOrderLog) => <div style={{ textAlign: 'right' }}><strong className="packing-order-income">+{fmt(calcPackingCommission(record.items, packingCommission, record.timestamp).income)}</strong>{!isPackingOrderPayable(record) && <small style={{ display: 'block', color: '#8c8c8c' }}>Không tính vào lương tháng</small>}</div> },
+                                    { title: 'Hoa hồng', width: 115, align: 'right' as const, render: (_: any, record: PackingOrderLog) => <div style={{ textAlign: 'right' }}><strong className="packing-order-income">+{fmt(calcPackingCommission(record.items, packingCommission, record.timestamp).income)}</strong></div> },
                                 ]}
                             />
                         </section>
@@ -9212,23 +9465,12 @@ const openConfigModal = () => {
     // TAB 3: THƯỞNG
     // ============================================
     const renderSalesBonus = () => {
-        const periodKey = overviewDateRange[0].format('YYYY-MM');
-        const periodEnd = overviewDateRange[0].endOf('month');
-        const eligibleEmployeeIds = employees
-            .filter(item => item.type === 'Official')
-            .filter(item => {
-                const endDate = employmentEndDates[normalizeAttendanceText(item.username)];
-                return !endDate || dayjs(endDate).isAfter(periodEnd, 'day');
-            })
-            .map(item => Number(item.id))
-            .filter(id => Number.isSafeInteger(id) && id > 0);
         const employee = currentEmployeePayroll
             || (isAdmin ? payrollData.find(item => item.type === 'Official') : undefined)
             || employees.find(item => matchesCurrentUserPayrollRow(item))
             || employees[0];
         const isOfficial = employee?.type === 'Official';
         const isEligible = Boolean(isOfficial
-            && payrollOverrides[`${employee?.id}_${overviewDateRange[0].format('YYYY-MM')}`]?.salesBonusEligible !== false
             && (!employmentEndDates[normalizeAttendanceText(employee?.username)]
                 || dayjs(employmentEndDates[normalizeAttendanceText(employee?.username)]).isAfter(overviewDateRange[0].endOf('month'), 'day')));
         const employeeBonus = isEligible
@@ -9242,12 +9484,6 @@ const openConfigModal = () => {
         return (
             <>
             <section className="att-sales-bonus">
-                {isAdmin && <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 12 }}>
-                    <Tooltip title={isCurrentPeriodLocked ? 'Mở khóa kỳ lương trước khi sửa người nhận thưởng.' : 'Chọn nhân viên được nhận thưởng doanh thu trong tháng đang xem.'}>
-                        <Button icon={<SettingOutlined />} disabled={!isCoreSnapshotReady || isCurrentPeriodLocked}
-                            onClick={() => setSalesBonusSettingsOpen(true)}>Cài đặt nhân viên nhận thưởng</Button>
-                    </Tooltip>
-                </div>}
                 {salesBonusError && !lockedSalesBonusSummary && (
                     <Alert
                         type="error"
@@ -9271,7 +9507,7 @@ const openConfigModal = () => {
                                 <span className={isOfficial ? 'is-official' : 'is-seasonal'}><CrownOutlined /> {isOfficial ? 'Nhân viên chính thức' : 'Nhân viên thời vụ'}</span>
                                 <div className={`att-sales-bonus__eligibility ${isEligible ? '' : 'is-ineligible'}`}>
                                     <InfoCircleOutlined />
-                                    <span><strong>{isEligible ? 'Đủ điều kiện nhận thưởng' : isOfficial && eligibleEmployeeIds.includes(Number(employee?.id)) ? 'Không được chọn nhận thưởng tháng này' : 'Không thuộc đối tượng áp dụng'}</strong></span>
+                                    <span><strong>{isEligible ? 'Đủ điều kiện nhận thưởng' : 'Không thuộc đối tượng áp dụng'}</strong></span>
                                 </div>
                             </div>
                         </div>
@@ -9335,25 +9571,6 @@ const openConfigModal = () => {
                     </div>
                 </Spin>
             </section>
-            {isAdmin && (
-                <SalesBonusSettingsModal
-                    open={salesBonusSettingsOpen}
-                    periodKey={periodKey}
-                    eligibleEmployeeIds={eligibleEmployeeIds}
-                    onClose={() => setSalesBonusSettingsOpen(false)}
-                    onSaved={(nextOverrides) => {
-                        attendanceInitialDataCache = null;
-                        setPayrollOverrides(nextOverrides as Record<string, PayrollOverride>);
-                        if (latestSnapshotRef.current) {
-                            latestSnapshotRef.current = {
-                                ...(latestSnapshotRef.current as Record<string, any>),
-                                payrollOverrides: nextOverrides,
-                            };
-                        }
-                        setSalesBonusSettingsOpen(false);
-                    }}
-                />
-            )}
             </>
         );
     };
@@ -9546,6 +9763,7 @@ const openConfigModal = () => {
                 amount: bonus.amount,
                 overtimeHours: bonus.overtimeHours,
                 detail: bonus.detail,
+                bonusDate: bonus.date && dayjs(bonus.date).isValid() ? dayjs(bonus.date) : defaultBonusDate(),
             });
             setBonusModalOpen(true);
         };
@@ -9570,7 +9788,7 @@ const openConfigModal = () => {
                             <Button className="att-bonus-primary" type="primary" icon={<PlusOutlined />} onClick={() => {
                                 setEditingBonus(null);
                                 bonusForm.resetFields();
-                                bonusForm.setFieldsValue({ bonusKind: 'manual' });
+                                bonusForm.setFieldsValue({ bonusKind: 'manual', bonusDate: defaultBonusDate() });
                                 setBonusModalOpen(true);
                             }}>Thêm thưởng</Button>
                         )}
@@ -11574,6 +11792,52 @@ const openConfigModal = () => {
                 </Space>
             </div>}
 
+            {/* Công nợ tạm giữ of the month being viewed only: bonuses on hold awaiting Trả lại / Trừ. */}
+            {activeTab === 'overview' && showPayrollManagementControls && (() => {
+                const periodKey = overviewDateRange[0].format('YYYY-MM');
+                const groups = payrollData.flatMap((row: any) => {
+                    const decisions = payrollOverrides[`${row.id}_${periodKey}`]?.bonusDecisions || {};
+                    const lines = Array.isArray(row.bonusLines) ? row.bonusLines as DecidedBonusLine[] : [];
+                    const items = Object.entries(decisions).filter(([, decision]) => isOpenHold(decision)).map(([key, decision]) => {
+                        const line = lines.find(item => item.key === key);
+                        return { key, label: line?.label || decision.label || key, amount: Number(line?.amount ?? decision.amount ?? 0), deadline: String(decision.deadline || ''), reason: decision.reason };
+                    });
+                    if (!items.length) return [];
+                    const deadline = items.map(item => item.deadline).filter(Boolean).sort()[0] || '';
+                    return [{ empId: Number(row.id), name: String(row.name || ''), items, deadline, total: items.reduce((sum, item) => sum + item.amount, 0) }];
+                });
+                if (!groups.length) return null;
+                const today = dayjs().startOf('day');
+                return (
+                    <div className="att-hold-debts">
+                        <div className="att-hold-debts__title">
+                            Công nợ tạm giữ · tháng {overviewDateRange[0].format('MM/YYYY')}
+                            <span>{fmt(groups.reduce((sum, group) => sum + group.total, 0))}</span>
+                        </div>
+                        {groups.map(group => {
+                            const daysLeft = group.deadline ? dayjs(group.deadline).startOf('day').diff(today, 'day') : null;
+                            const overdue = daysLeft !== null && daysLeft < 0;
+                            const picks = group.items.map(item => ({ key: item.key, label: item.label, amount: item.amount }));
+                            return (
+                                <div key={group.empId} className="att-hold-debts__row">
+                                    <span className="att-hold-debts__name">{group.name}</span>
+                                    <Tooltip title={<div>{group.items.map(item => <div key={item.key}>{item.label}: {fmt(item.amount)}{item.reason ? ` · ${item.reason}` : ''}</div>)}</div>}>
+                                        <span className="att-hold-debts__amount">{fmt(group.total)} <small>({group.items.length} khoản)</small></span>
+                                    </Tooltip>
+                                    <span className={`att-hold-debts__due${overdue ? ' is-overdue' : ''}`}>
+                                        {daysLeft === null ? 'Chưa đặt hạn' : overdue ? `Quá hạn ${-daysLeft} ngày · tự trừ sau ${dayjs(group.deadline).add(HOLD_AUTO_DEDUCT_GRACE_DAYS, 'day').format('DD/MM')}` : daysLeft === 0 ? 'Hạn hôm nay' : `Hạn ${dayjs(group.deadline).format('DD/MM')} · còn ${daysLeft} ngày`}
+                                    </span>
+                                    <span className="att-hold-debts__actions">
+                                        <Button size="small" type="link" onClick={() => confirmBonusResolution(group.empId, picks, 'release', periodKey, isCurrentPeriodLocked)}>Trả lại</Button>
+                                        <Button size="small" type="link" danger onClick={() => confirmBonusResolution(group.empId, picks, 'forfeit', periodKey, isCurrentPeriodLocked)}>Trừ</Button>
+                                    </span>
+                                </div>
+                            );
+                        })}
+                    </div>
+                );
+            })()}
+
             {/* Tab Content */}
             <div className={`att-tab-content${!isAdmin ? ' att-tab-content--staff' : ''}${activeTab === 'attendance' ? ' att-tab-content--attendance' : ''}`}>
                 {renderActiveTabContent()}
@@ -11626,7 +11890,7 @@ const openConfigModal = () => {
                 title={null}
                 open={!!payslipModal && !bulkSendProgress?.running}
                 forceRender // Bulk Gmail builds each PDF from this content while the modal stays closed.
-                onCancel={() => { setPayslipModal(null); setPayslipPdfDetailOpen(false); }}
+                onCancel={() => { setPayslipModal(null); setPayslipPdfDetailOpen(false); setPayslipEditMode(false); }}
                 footer={null}
                 width={payslipPdfDetailOpen ? 'calc(100vw - 32px)' : 1180}
                 className={`att-payslip-modal${payslipPdfDetailOpen ? ' att-payslip-modal-detail' : ''}`}
@@ -11719,6 +11983,12 @@ const openConfigModal = () => {
                     if ((p.totalBonus || 0) !== 0) {
                         addLedgerRow('bonus', 'Thưởng', empBonuses.length ? `${empBonuses.length} khoản thưởng` : 'Thưởng bổ sung', p.totalBonus || 0, 'positive');
                     }
+                    if ((p.heldBonus || 0) > 0 || (p.deductedBonus || 0) > 0) {
+                        addLedgerRow('bonus-withheld', 'Thưởng tạm giữ / bị trừ', [
+                            (p.heldBonus || 0) > 0 ? `Tạm giữ ${fmt(p.heldBonus)}` : '',
+                            (p.deductedBonus || 0) > 0 ? `Bị trừ ${fmt(p.deductedBonus)}` : '',
+                        ].filter(Boolean).join(' · ') + ' — lý do xem ở phiếu chi tiết', 0, 'neutral');
+                    }
                     if ((p.myFines || 0) !== 0) {
                         addLedgerRow('fine', 'Khấu trừ vi phạm', empFines.length ? `${empFines.length} khoản phạt · ${displayEmpFines.length} nhóm` : 'Phạt vi phạm nội quy', -(p.myFines || 0), 'negative');
                     }
@@ -11729,21 +11999,125 @@ const openConfigModal = () => {
                         addLedgerRow('adjust', 'Điều chỉnh khác', p.adjustNote || 'Điều chỉnh thủ công', p.extraAdjust || 0, (p.extraAdjust || 0) > 0 ? 'positive' : 'negative');
                     }
                     let auditBalance = 0;
-                    const auditLedgerRows: Array<{ key: string; label: string; note: string; effectiveAt: string; delta: number; balance: number; tone: 'neutral' | 'positive' | 'negative' }> = [];
-                    const addAuditRow = (key: string, label: string, note: string, effectiveAt: string, delta: number, tone: 'neutral' | 'positive' | 'negative') => {
+                    const decidedBonusLines = new Map<string, DecidedBonusLine>((Array.isArray(p.bonusLines) ? p.bonusLines as DecidedBonusLine[] : []).map(line => [line.key, line]));
+                    const canDecideBonuses = payslipEditMode && isAdmin && !isCurrentPeriodLocked && isPayrollDataReady;
+                    const auditLedgerRows: Array<{ key: string; label: string; note: string; effectiveAt: string; delta: number; balance: number; tone: 'neutral' | 'positive' | 'negative'; line?: DecidedBonusLine }> = [];
+                    const addAuditRow = (key: string, label: string, note: string, effectiveAt: string, delta: number, tone: 'neutral' | 'positive' | 'negative', line?: DecidedBonusLine) => {
                         auditBalance += delta;
-                        auditLedgerRows.push({ key, label, note, effectiveAt, delta, balance: auditBalance, tone });
+                        auditLedgerRows.push({ key, label, note, effectiveAt, delta, balance: auditBalance, tone, line });
+                    };
+                    // A bonus row adds only what is actually paid; the decision shows why.
+                    const addBonusAuditRow = (key: string, lineKey: string, label: string, note: string, effectiveAt: string, amount: number) => {
+                        const line = decidedBonusLines.get(lineKey);
+                        addAuditRow(key, label, note, effectiveAt, line ? line.paid : amount, 'positive', line);
                     };
                     addAuditRow('base', p.isHourly ? 'Lương theo ca' : 'Lương cơ bản', p.isHourly ? `${p.shifts} ca × ${fmt(p.salaryPerShift)}/ca` : 'Theo hợp đồng lao động', overviewDateRange[0].format('DD/MM/YYYY'), p.salaryBase, 'neutral');
-                    if ((p.packIncome || 0) !== 0) addAuditRow('packing', 'Lương năng suất (Đóng gói)', `${(p.packTotalUnits || 0).toLocaleString('vi-VN')} gói · ${(p.packOrderCount || 0).toLocaleString('vi-VN')} đơn`, overviewDateRange[0].format('MM/YYYY'), p.packIncome || 0, 'positive');
+                    const grossPackIncome = decidedBonusLines.get(PACKING_LINE_KEY)?.amount ?? (p.packIncome || 0);
+                    if (grossPackIncome !== 0) addBonusAuditRow('packing', PACKING_LINE_KEY, 'Lương năng suất (Đóng gói)', `${(p.packTotalUnits || 0).toLocaleString('vi-VN')} gói · ${(p.packOrderCount || 0).toLocaleString('vi-VN')} đơn`, overviewDateRange[0].format('MM/YYYY'), grossPackIncome);
                     if (empBonuses.length) {
-                        empBonuses.forEach((bonus: any, index: number) => addAuditRow(`bonus-${index}`, bonus.type || 'Thưởng bổ sung', bonus.detail || 'Khen thưởng / Phụ cấp', bonus.date ? dayjs(bonus.date).format('DD/MM/YYYY') : '—', bonus.amount || 0, 'positive'));
+                        empBonuses.forEach((bonus: any, index: number) => addBonusAuditRow(`bonus-${index}`, bonusRecordLineKey(bonus.id), bonus.type || 'Thưởng bổ sung', bonus.detail || 'Khen thưởng / Phụ cấp', bonus.date ? dayjs(bonus.date).format('DD/MM/YYYY') : '—', bonus.amount || 0));
                     } else if ((p.mBonus || 0) > 0) {
                         addAuditRow('bonus', 'Thưởng khác', 'Theo quy định công ty', overviewDateRange[1].format('DD/MM/YYYY'), p.mBonus, 'positive');
                     }
-                    if ((p.salesBonus || 0) > 0) {
-                        addAuditRow('sales-bonus', 'Thưởng doanh số', `${(activeSalesBonusSummary.rate * 100).toLocaleString('vi-VN')}% doanh thu đủ điều kiện`, overviewDateRange[1].format('DD/MM/YYYY'), p.salesBonus, 'positive');
+                    const grossSalesBonus = decidedBonusLines.get(SALES_LINE_KEY)?.amount ?? (p.salesBonus || 0);
+                    if (grossSalesBonus > 0) {
+                        addBonusAuditRow('sales-bonus', SALES_LINE_KEY, 'Thưởng doanh số', `${(activeSalesBonusSummary.rate * 100).toLocaleString('vi-VN')}% doanh thu đủ điều kiện`, overviewDateRange[1].format('DD/MM/YYYY'), grossSalesBonus);
                     }
+                    const pendingHoldCount = [...decidedBonusLines.values()].filter(line => line.status === 'hold').length;
+                    // Edit mode: every bonus line with money can be ticked; actions live in one toolbar.
+                    const selectableBonusRows = auditLedgerRows.filter(row => row.line && row.line.amount > 0);
+                    const selectedKeys = selectedBonusLines.empId === p.id ? selectedBonusLines.keys.filter(key => selectableBonusRows.some(row => row.line!.key === key)) : [];
+                    const selectedRows = selectableBonusRows.filter(row => selectedKeys.includes(row.line!.key));
+                    const selectedPicks = selectedRows.map(row => ({ key: row.line!.key, label: row.label, amount: row.line!.amount }));
+                    const selectedTotal = selectedPicks.reduce((sum, item) => sum + item.amount, 0);
+                    const selectedStatuses = new Set(selectedRows.map(row => row.line!.status));
+                    const setSelectedKeys = (keys: string[]) => setSelectedBonusLines({ empId: p.id, keys });
+                    const toggleBonusKey = (key: string) => setSelectedKeys(selectedKeys.includes(key) ? selectedKeys.filter(item => item !== key) : [...selectedKeys, key]);
+                    const renderBonusDecisionNote = (line?: DecidedBonusLine) => {
+                        const decision = line?.decision;
+                        if (!line || !decision) return null;
+                        const settledOn = decision.resolvedAt ? ` ${dayjs(decision.resolvedAt).format('DD/MM')}` : '';
+                        const tag = decision.resolution === 'released'
+                            ? { color: 'green', text: decision.settledAfterLock ? `Đã trả lại riêng${settledOn}` : 'Đã trả lại' }
+                            : line.autoDeducted || (line.status === 'deduct' && line.expired && decision.action === 'hold' && !decision.resolution)
+                                ? { color: 'red', text: 'Tự trừ · quá hạn 5 ngày' }
+                            : decision.resolution === 'deducted' || line.status === 'deduct'
+                                ? { color: 'red', text: decision.action === 'hold' ? `Đã trừ${settledOn}` : 'Đã trừ' }
+                                : line.expired
+                                    ? { color: 'red', text: `Quá hạn · tự trừ sau ${holdAutoDeductAt(decision)?.format('DD/MM') || ''}` }
+                                    : { color: 'orange', text: `Tạm giữ · hạn ${dayjs(decision.deadline).format('DD/MM')}` };
+                        return (
+                            <div className="ps-bonus-decision">
+                                <Tooltip title={describeBonusDecision(line)}><Tag color={tag.color} style={{ marginInlineEnd: 0 }}>{tag.text}</Tag></Tooltip>
+                                {decision.reason && <div className="ps-bonus-decision-reason" title={decision.reason}>Lý do: {decision.reason}</div>}
+                            </div>
+                        );
+                    };
+                    const payslipSummary = buildPayslipSummary(p, { fines: displayEmpFines.map((fine: any) => ({ label: fine.type || 'Phạt vi phạm', amount: fine.amount || 0, count: fine.groupedCount || 1 })) });
+                    // Five green summary lines: A + B − C − D = E. Click A–D to see what is inside.
+                    const countLabel = (item: { label: string; count: number }, unit = 'lần') => item.count > 1 ? `${item.label} (${item.count} ${unit})` : item.label;
+                    const summaryLine = (id: string, label: string, amount: string, details: Array<{ key: string; label: string; amount: string; note?: string; tone?: 'hold' | 'minus' }>, extra?: React.ReactNode) => {
+                        const open = Boolean(payslipSummaryOpen[id]) && details.length > 0;
+                        return <>
+                            <tr className={`ps-audit-final ps-summary-line ps-summary-${id.toLowerCase()}${details.length ? ' is-expandable' : ''}`}
+                                onClick={details.length ? () => setPayslipSummaryOpen(current => ({ ...current, [id]: !current[id] })) : undefined}
+                                aria-expanded={details.length ? open : undefined}>
+                                <td>{id}</td>
+                                <td colSpan={4}><strong>{details.length > 0 && <span className="ps-summary-caret">{open ? '▾' : '▸'}</span>}{label}</strong>{extra}</td>
+                                <td>{amount}</td>
+                            </tr>
+                            {open && details.map(item => (
+                                <tr key={`${id}-${item.key}`} className={`ps-summary-detail ps-summary-${id.toLowerCase()}${item.tone ? ` is-${item.tone}` : ''}`}>
+                                    <td /><td colSpan={4}>{item.label}{item.note && <small> · {item.note}</small>}</td><td>{item.amount}</td>
+                                </tr>
+                            ))}
+                        </>;
+                    };
+                    const renderSummaryRows = () => <>
+                        {summaryLine('A', 'Lương cơ bản', fmt(payslipSummary.base), p.isHourly
+                            ? [{ key: 'shift', label: `${p.shifts || 0} ca × ${fmt(p.salaryPerShift || 0)}/ca`, amount: fmt(payslipSummary.base) }]
+                            : [
+                                { key: 'contract', label: 'Lương theo hợp đồng lao động', amount: fmt(Number(p.baseSalary) || payslipSummary.base) },
+                                { key: 'shifts', label: `Số ca tính lương: ${p.shifts || 0} ca${(p.absentDays || 0) > 0 ? ` · nghỉ ${p.absentDays} ngày/ca (khấu trừ ở mục C)` : ''}`, amount: fmt(payslipSummary.base) },
+                            ])}
+                        {summaryLine('B', 'Thưởng', `+ ${fmt(payslipSummary.bonusTotal)}`,
+                            payslipSummary.bonusItems.map(item => ({ key: item.label, label: countLabel(item), amount: `+ ${fmt(item.amount)}` })))}
+                        {summaryLine('C', 'Phạt / khấu trừ', `- ${fmt(payslipSummary.deductionTotal)}`, [
+                            ...payslipSummary.fineItems.map(item => ({ key: `fine-${item.label}`, label: countLabel(item, 'khoản'), amount: `- ${fmt(item.amount)}`, tone: 'minus' as const })),
+                            ...payslipSummary.otherDeductions.map(item => ({ key: `other-${item.label}`, label: item.label, amount: `- ${fmt(item.amount)}`, tone: 'minus' as const })),
+                            ...payslipSummary.deductedItems.map((item, index) => ({ key: `cut-${index}`, label: `Thưởng bị trừ: ${item.label}`, note: item.note, amount: `- ${fmt(item.amount)}`, tone: 'minus' as const })),
+                        ])}
+                        {summaryLine('D', 'Tạm giữ', `- ${fmt(payslipSummary.held)}`,
+                            payslipSummary.heldItems.map((item, index) => ({ key: `hold-${index}`, label: item.label, note: item.note, amount: `- ${fmt(item.amount)}`, tone: 'hold' as const })))}
+                        <tr className="ps-audit-final"><td>E</td><td colSpan={4}><strong>THỰC LĨNH CUỐI KỲ = A + B − C − D</strong></td><td>{fmt(p.finalSalary)}</td></tr>
+                    </>;
+                    const renderBonusToolbar = () => {
+                        if (!canDecideBonuses) return null;
+                        const status = selectedStatuses.size === 1 ? [...selectedStatuses][0] : null;
+                        return (
+                            <div className={`ps-admin-only ps-bonus-toolbar${selectedPicks.length ? ' is-active' : ''}`}>
+                                {selectedPicks.length ? <>
+                                    <span>Đã chọn <b>{selectedPicks.length}</b> khoản · <b>{fmt(selectedTotal)}</b></span>
+                                    <span className="ps-bonus-toolbar-spacer" />
+                                    {!status && <span className="ps-bonus-toolbar-hint">Chọn các khoản cùng trạng thái để xử lý cùng lúc.</span>}
+                                    {status === 'pay' && <>
+                                        <Button size="small" onClick={() => askBonusDecision(p.id, selectedPicks, 'hold')}>Tạm giữ</Button>
+                                        <Button size="small" danger onClick={() => askBonusDecision(p.id, selectedPicks, 'deduct')}>Trừ</Button>
+                                    </>}
+                                    {status === 'hold' && <>
+                                        <Button size="small" type="primary" onClick={() => confirmBonusResolution(p.id, selectedPicks, 'release')}>Trả lại</Button>
+                                        <Button size="small" danger onClick={() => confirmBonusResolution(p.id, selectedPicks, 'forfeit')}>Trừ hẳn</Button>
+                                    </>}
+                                    {status === 'deduct' && <Button size="small" onClick={() => confirmBonusResolution(p.id, selectedPicks, 'pay')}>Hoàn tác</Button>}
+                                    <Button size="small" type="text" onClick={() => setSelectedKeys([])}>Bỏ chọn</Button>
+                                </> : <>
+                                    <span className="ps-bonus-toolbar-hint">Tick ô bên trái các khoản thưởng để Tạm giữ hoặc Trừ.</span>
+                                    <span className="ps-bonus-toolbar-spacer" />
+                                    {pendingHoldCount > 0 && <span className="ps-bonus-toolbar-warning">Còn {pendingHoldCount} khoản đang tạm giữ — nếu chưa xử lý, khi chốt sẽ chuyển thành công nợ tạm giữ.</span>}
+                                </>}
+                            </div>
+                        );
+                    };
                     if (displayEmpFines.length) {
                         displayEmpFines.forEach((fine: any, index: number) => addAuditRow(`fine-${index}`, fine.type || 'Phạt vi phạm', fine.detail, fineTime(fine) || '—', -(fine.amount || 0), 'negative'));
                     } else if ((p.myFines || 0) > 0) {
@@ -11781,11 +12155,9 @@ const openConfigModal = () => {
                             onOk: () => {
                                 setPayrollOverrides(prev => {
                                     const next = { ...prev };
-                                    const recipientFlags = Object.fromEntries((['salesBonusEligible', 'packingIncomeEligible'] as const)
-                                        .filter(field => typeof prev[overrideKey]?.[field] === 'boolean')
-                                        .map(field => [field, prev[overrideKey][field]]));
-                                    if (Object.keys(recipientFlags).length) {
-                                        next[overrideKey] = recipientFlags;
+                                    const decisions = prev[overrideKey]?.bonusDecisions;
+                                    if (decisions && Object.keys(decisions).length) {
+                                        next[overrideKey] = { bonusDecisions: decisions };
                                     } else delete next[overrideKey];
                                     return next;
                                 });
@@ -11987,15 +12359,37 @@ const openConfigModal = () => {
                                             {hasBankQr ? <div className="ps-audit-bank-stack"><div className="ps-audit-rail-qr"><img data-payslip-qr="true" src={payslipVietQrUrl} alt={`VietQR chuyển lương cho ${p.name}`} /></div><div className="ps-audit-bank-info"><strong>{bankLabel || 'Tài khoản nhận lương'}</strong><div><span>STK <b>{payslipEmployee?.bankAccount}</b></span><span>Người thụ hưởng <b>{bankAccountName}</b></span></div></div></div> : <div className="ps-audit-bank-missing"><BankOutlined /><div><strong>Chưa có tài khoản nhận lương</strong><span>Bổ sung ngân hàng và số tài khoản trong hồ sơ nhân viên.</span></div></div>}
                                         </aside>
                                         <main className="ps-audit-ledger-main">
-                                            <div className="ps-audit-heading"><div><span>PHIẾU LƯƠNG CHI TIẾT</span><h1>DIỄN BIẾN LƯƠNG</h1><p>Chi tiết các khoản mục theo trình tự thời gian</p></div><div className="ps-audit-heading-meta"><b>DBY SOFTWARE</b><small>{periodLabel}</small><small>Ngày kết xuất: {issueDate}</small></div></div>
+                                            <div className="ps-audit-heading"><div><span>{canDecideBonuses ? <span className="ps-admin-only" style={{ color: '#d46b08' }}>SỬA PHIẾU LƯƠNG · </span> : null}PHIẾU LƯƠNG CHI TIẾT</span><h1>DIỄN BIẾN LƯƠNG</h1><p>Chi tiết các khoản mục theo trình tự thời gian</p></div><div className="ps-audit-heading-meta"><b>DBY SOFTWARE</b><small>{periodLabel}</small><small>Ngày kết xuất: {issueDate}</small></div></div>
+                                            {renderBonusToolbar()}
                                             <div className="ps-audit-ledger-table-wrap">
-                                                <table className="ps-audit-ledger-table"><thead><tr><th>#</th><th>Khoản mục</th><th>Diễn giải</th><th>Ngày / giờ hiệu lực</th><th>Biến động</th><th>Số dư sau tính</th></tr></thead><tbody>
-                                                    {auditLedgerRows.filter(item => item.tone !== 'negative').map((item, index) => (
-                                                        <tr key={item.key}><td><span className={`ps-audit-step ps-audit-step-${item.tone}`}>{index + 1}</span></td><td><strong>{item.label}</strong></td><td><span>{item.note}</span></td><td>{item.effectiveAt}</td><td className={`ps-audit-money ps-audit-money-${item.tone}`}>{item.delta > 0 && index > 0 ? '+' : ''} {fmt(Math.abs(item.delta))}</td><td className="ps-audit-balance">{fmt(item.balance)}</td></tr>
-                                                    ))}
+                                                <table className={`ps-audit-ledger-table${canDecideBonuses ? ' is-editing' : ''}`}><thead><tr>
+                                                    <th>{canDecideBonuses && selectableBonusRows.length > 0
+                                                        ? <Checkbox className="ps-admin-only" aria-label="Chọn tất cả khoản thưởng"
+                                                            checked={selectedKeys.length > 0 && selectedKeys.length === selectableBonusRows.length}
+                                                            indeterminate={selectedKeys.length > 0 && selectedKeys.length < selectableBonusRows.length}
+                                                            onChange={event => setSelectedKeys(event.target.checked ? selectableBonusRows.map(row => row.line!.key) : [])} />
+                                                        : '#'}</th>
+                                                    <th>Khoản mục</th><th>Diễn giải</th><th>Ngày / giờ hiệu lực</th><th>Biến động</th><th>Số dư sau tính</th></tr></thead><tbody>
+                                                    {auditLedgerRows.filter(item => item.tone !== 'negative').map((item, index) => {
+                                                        const withheld = item.line && item.line.status !== 'pay';
+                                                        const selectable = canDecideBonuses && selectableBonusRows.includes(item);
+                                                        const selected = selectable && selectedKeys.includes(item.line!.key);
+                                                        return (
+                                                        <tr key={item.key} className={selectable ? `ps-bonus-row${selected ? ' is-selected' : ''}` : undefined}
+                                                            onClick={selectable ? () => toggleBonusKey(item.line!.key) : undefined}>
+                                                            <td>{selectable
+                                                                ? <Checkbox className="ps-admin-only" aria-label={`Chọn ${item.label}`} checked={selected} onClick={event => event.stopPropagation()} onChange={() => toggleBonusKey(item.line!.key)} />
+                                                                : <span className={`ps-audit-step ps-audit-step-${item.tone}`}>{index + 1}</span>}</td>
+                                                            <td><strong>{item.label}</strong></td><td><span>{item.note}</span>{renderBonusDecisionNote(item.line)}</td><td>{item.effectiveAt}</td>
+                                                            <td className={`ps-audit-money ps-audit-money-${withheld ? 'neutral' : item.tone}`}>{withheld
+                                                                ? <><s className="ps-bonus-struck">+ {fmt(item.line!.amount)}</s><div>{fmt(0)}</div></>
+                                                                : <>{item.delta > 0 && index > 0 ? '+' : ''} {fmt(Math.abs(item.delta))}</>}</td>
+                                                            <td className="ps-audit-balance">{fmt(item.balance)}</td></tr>
+                                                        );
+                                                    })}
                                                     {auditLedgerRows.some(item => item.tone === 'negative') && <tr className="ps-audit-section"><td colSpan={6}><div><strong>CÁC KHOẢN KHẤU TRỪ</strong><span>Tổng khấu trừ: <b>-{fmt(totalDeductions)}</b> ({auditLedgerRows.filter(item => item.tone === 'negative').length} khoản)</span></div></td></tr>}
                                                     {auditLedgerRows.filter(item => item.tone === 'negative').map((item, index) => <tr key={item.key}><td><span className="ps-audit-step ps-audit-step-negative">{auditLedgerRows.filter(row => row.tone !== 'negative').length + index + 1}</span></td><td><strong>{item.label}</strong></td><td><span>{item.note}</span></td><td>{item.effectiveAt}</td><td className="ps-audit-money ps-audit-money-negative">- {fmt(Math.abs(item.delta))}</td><td className="ps-audit-balance">{fmt(item.balance)}</td></tr>)}
-                                                    <tr className="ps-audit-final"><td><CheckCircleOutlined /></td><td colSpan={4}><strong>THỰC LĨNH CUỐI KỲ</strong></td><td>{fmt(p.finalSalary)}</td></tr>
+                                                    {renderSummaryRows()}
                                                 </tbody></table>
                                             </div>
                                         </main>
@@ -12229,13 +12623,16 @@ const openConfigModal = () => {
                             <div className="ps-ledger-actions">
                                 <div>
                                     {payslipPdfDetailOpen && <span className="ps-action-verification"><SafetyCertificateOutlined /> Xác nhận bởi: Bộ phận Tài chính &amp; Nhân sự DBY Software</span>}
-                                    {isAdmin && !isCurrentPeriodLocked && p.hasOverride && (
+                                    {canDecideBonuses && p.hasOverride && (
                                         <Button size="small" danger type="text" icon={<DeleteOutlined />} onClick={clearOverride}>
                                             Xóa điều chỉnh
                                         </Button>
                                     )}
                                 </div>
                                 <div style={{ display: 'flex', gap: 8 }}>
+                                    {payslipPdfDetailOpen && isAdmin && !isCurrentPeriodLocked && (payslipEditMode
+                                        ? <Button icon={<EyeOutlined />} onClick={() => setPayslipEditMode(false)}>Xem trước</Button>
+                                        : <Button icon={<EditOutlined />} disabled={!isPayrollDataReady} onClick={() => setPayslipEditMode(true)}>Sửa phiếu lương</Button>)}
                                     {payslipPdfDetailOpen ? (
                                         <>
                                             {isAdmin && (isCurrentPeriodLocked ? (() => {
@@ -12278,7 +12675,7 @@ const openConfigModal = () => {
                                     ) : (
                                         <Button icon={<EyeOutlined />} onClick={() => setPayslipPdfDetailOpen(true)}>Xem phiếu</Button>
                                     )}
-                                    <Button type="primary" onClick={() => { setPayslipModal(null); setPayslipPdfDetailOpen(false); }}>Đóng</Button>
+                                    <Button type="primary" onClick={() => { setPayslipModal(null); setPayslipPdfDetailOpen(false); setPayslipEditMode(false); }}>Đóng</Button>
                                 </div>
                             </div>
 
@@ -12701,6 +13098,16 @@ const openConfigModal = () => {
                             <Select.Option value="manual">Thưởng lẻ</Select.Option>
                             <Select.Option value="overtime">Thưởng tăng ca</Select.Option>
                         </Select>
+                    </Form.Item>
+                    <Form.Item name="bonusDate" label="Ngày thưởng" rules={[{ required: true, message: 'Chọn ngày thưởng' }]}
+                        extra="Khoản thưởng được tính vào lương của tháng chứa ngày này.">
+                        <DatePicker
+                            size="large"
+                            style={{ width: '100%' }}
+                            format="DD/MM/YYYY"
+                            allowClear={false}
+                            disabledDate={current => Boolean(current) && isDateInLockedPeriod(current)}
+                        />
                     </Form.Item>
                     <Form.Item noStyle shouldUpdate={(prev, cur) => prev.bonusKind !== cur.bonusKind}>
                         {({ getFieldValue }) => getFieldValue('bonusKind') === 'overtime' ? (

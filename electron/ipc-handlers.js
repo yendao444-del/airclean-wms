@@ -74,6 +74,10 @@ const DATA_SAFETY_ALLOWED_CHANNELS = new Set([
   "attendance:updatePayrollOverride",
   "attendance:updateSalesBonusSettings",
   "attendance:updatePackingIncomeSettings",
+  // One bonus line per call, admin-only, rejected for locked months.
+  "attendance:updateBonusDecision",
+  // An employee confirms their own locked payslip; one keyed record, no other data changes.
+  "attendance:confirmPayslip",
   "attendance:updatePayrollLock",
   "attendance:updatePackingCommission",
   "attendance:createFine",
@@ -284,6 +288,9 @@ const { readWorkdayPolicy, dispatchDailyTasks } = require("./attendance-workday-
 const workdayPolicyPromise = import("./attendance-workday-policy.mjs");
 const { updateAttendanceBranches } = require("./attendance-branch-store.cjs");
 const { readSalesBonusSettings, saveSalesBonusSettings, readPackingIncomeSettings, savePackingIncomeSettings } = require("./attendance-sales-bonus-settings.cjs");
+const { saveBonusDecision } = require("./attendance-bonus-decisions.cjs");
+const { confirmPayslip } = require("./attendance-payslip-confirmations.cjs");
+const { appendShiftCheckLedger, readShiftCheckHistory } = require("./handling-unit-shift-check-ledger.cjs");
 const { saveAttendanceAutosave } = require("./attendance-autosave-store.cjs");
 const { deleteAttendanceFines } = require("./attendance-bulk-delete-fines.cjs");
 const {
@@ -8049,6 +8056,19 @@ ipcMain.handle("handlingUnits:setHiddenSkus", async (_event, payload = {}) => {
   }
 });
 
+// Read-only: end-of-shift check history of every SKU for a day range.
+ipcMain.handle("handlingUnits:getShiftCheckHistory", async (_event, payload = {}) => {
+  try {
+    requireRole("admin", "manager", "staff");
+    if (!prisma) throw new Error("Prisma not available");
+    const data = await readShiftCheckHistory(prisma, { from: payload?.from, to: payload?.to });
+    return { success: true, data };
+  } catch (error) {
+    console.error("❌ handlingUnits:getShiftCheckHistory error:", error.message);
+    return { success: false, error: error.message };
+  }
+});
+
 ipcMain.handle("handlingUnits:getWorkspace", async (_event, options = {}) => {
   try {
     const stockCheckWorkspace = options?.purpose === "stock-check";
@@ -11214,6 +11234,8 @@ async function appendHandlingUnitsTransactions(tx, entries) {
       }),
     );
     await recordShiftEvents(tx, nextItems);
+    // Kiểm cuối ca is also kept permanently; the shared log below is capped.
+    await appendShiftCheckLedger(tx, nextItems, items);
     items = [...nextItems, ...items].slice(0, 500);
     await tx.appConfig.upsert({
       where: { key },
@@ -33280,6 +33302,48 @@ ipcMain.handle("attendance:updatePackingIncomeSettings", async (_event, payload 
   }
 });
 
+ipcMain.handle("attendance:confirmPayslip", async (_event, payload = {}) => {
+  try {
+    requireRole("admin", "manager", "staff");
+    if (!prisma) throw new Error("Prisma not available");
+    const actor = { username: currentSession.username };
+    const data = await enqueueAttendanceDataWrite(() => confirmPayslip(getPrismaDirectTx(), payload, { actor }),
+      { priority: true, maxQueueWaitMs: 3000 });
+    invalidateAttendanceSnapshotCaches();
+    if (!data.unchanged) void logActivity({
+      module: "attendance", action: "CONFIRM_PAYSLIP", severity: "INFO",
+      recordName: data.key, userName: actor.username,
+      description: `Nhân viên xác nhận đúng lương ${data.confirmation.periodKey}: ${data.confirmation.finalSalary}`,
+    }).catch(error => console.warn("Không thể ghi audit xác nhận lương:", error.message));
+    return { success: true, data };
+  } catch (error) {
+    console.error("❌ attendance:confirmPayslip error:", error.message);
+    return { success: false, error: error.message };
+  }
+});
+
+ipcMain.handle("attendance:updateBonusDecision", async (_event, payload = {}) => {
+  try {
+    requireRole("admin");
+    if (!prisma) throw new Error("Prisma not available");
+    const actor = { username: currentSession.username };
+    const data = await enqueueAttendanceDataWrite(() => saveBonusDecision(getPrismaDirectTx(), payload, {
+      actor, isMonthLocked: isAttendanceMonthLocked,
+    }), { priority: true, maxQueueWaitMs: 3000 });
+    invalidateAttendanceSnapshotCaches();
+    const opLabel = { pay: "Trả", hold: "Tạm giữ", deduct: "Trừ", release: "Trả lại sau tạm giữ", forfeit: "Trừ hẳn sau tạm giữ" }[data.op];
+    void logActivity({
+      module: "attendance", action: "UPDATE_BONUS_DECISION", severity: "WARNING",
+      recordName: `${data.empId}_${data.periodKey}`, userName: actor.username,
+      description: `${opLabel} ${data.lineKeys.length} khoản (${data.lineKeys.join(", ")}) kỳ ${data.periodKey} của nhân viên #${data.empId}${data.reason ? `: ${data.reason}` : ""}`,
+    }).catch(error => console.warn("Không thể ghi audit xử lý thưởng:", error.message));
+    return { success: true, data };
+  } catch (error) {
+    console.error("❌ attendance:updateBonusDecision error:", error.message);
+    return { success: false, error: error.message };
+  }
+});
+
 ipcMain.handle("attendance:updatePayrollOverride", async (event, payload = {}) => {
   try {
     requireRole("admin");
@@ -33334,12 +33398,11 @@ ipcMain.handle("attendance:updatePayrollOverride", async (event, payload = {}) =
         let savedOverride = null;
         if (clear) {
           // Reset monetary adjustments without changing the separately
-          // administered sales-bonus or packing-income recipients.
-          const recipientFlags = Object.fromEntries(["salesBonusEligible", "packingIncomeEligible"]
-            .filter(field => typeof payrollOverrides[overrideKey]?.[field] === "boolean")
-            .map(field => [field, payrollOverrides[overrideKey][field]]));
-          if (Object.keys(recipientFlags).length) {
-            savedOverride = recipientFlags;
+          // administered bonus decisions (Trả / Tạm giữ / Trừ).
+          const decisions = payrollOverrides[overrideKey]?.bonusDecisions;
+          const kept = decisions && typeof decisions === "object" && Object.keys(decisions).length ? { bonusDecisions: decisions } : {};
+          if (Object.keys(kept).length) {
+            savedOverride = kept;
             payrollOverrides[overrideKey] = savedOverride;
           } else delete payrollOverrides[overrideKey];
         }

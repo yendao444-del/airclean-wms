@@ -548,6 +548,11 @@ export interface ElectronAPI {
     }>;
   };
   handlingUnits: {
+    getShiftCheckHistory: (data: { from?: string; to?: string }) => Promise<{
+      success: boolean;
+      data?: { records: import('../components/ShiftCheckHistory').ShiftCheckRecord[]; total: number; truncated: boolean };
+      error?: string;
+    }>;
     getCheckHistory: (options: { sku: string }) => Promise<{ success: boolean; data?: import('../lib/handlingUnitHistory').HandlingUnitHistoryEntry[]; error?: string }>;
     getReconciliation: (sku: string) => Promise<{ success: boolean; data?: import('./handlingUnitReconciliation').ReconciliationPreview; error?: string }>;
     confirmReconciliation: (data: import('./handlingUnitReconciliation').ReconciliationPayload) => Promise<{ success: boolean; data?: { duplicate?: boolean }; error?: string }>;
@@ -1509,6 +1514,21 @@ export interface ElectronAPI {
     getCurrent: () => Promise<{ success: boolean; data?: any; error?: string }>;
   };
   attendance: {
+    confirmPayslip: (data: { periodKey: string; finalSalary: number }) => Promise<{
+      success: boolean;
+      data?: { key: string; confirmation: PayslipConfirmation; payslipConfirmations: Record<string, PayslipConfirmation>; unchanged?: boolean };
+      error?: string;
+    }>;
+    updateBonusDecision: (data: {
+      empId: number;
+      periodKey: string;
+      lineKey?: string;
+      lineKeys?: string[];
+      op: 'pay' | 'hold' | 'deduct' | 'release' | 'forfeit';
+      reason?: string;
+      deadline?: string;
+      lineInfo?: Record<string, { amount: number; label?: string }>;
+    }) => Promise<{ success: boolean; data?: { payrollOverrides: Record<string, any> }; error?: string }>;
     getPackingIncomeSettings: (data: { periodKey: string }) => ReturnType<ElectronAPI['attendance']['getSalesBonusSettings']>;
     updatePackingIncomeSettings: (data: { periodKey: string; employeeIds: number[]; expectedRevision: string }) => ReturnType<ElectronAPI['attendance']['updateSalesBonusSettings']>;
     getSalesBonusSettings: (data: { periodKey: string }) => Promise<{
@@ -2104,3 +2124,5 @@ declare global {
     electronAPI: ElectronAPI;
   }
 }
+
+export type PayslipConfirmation = { empId: number; username: string; periodKey: string; finalSalary: number; lockedAt: string; confirmedAt: string };

@@ -68,6 +68,7 @@ import { canRecheckHandlingUnit } from "../lib/handlingUnitCheck";
 import PrepackManagement from "./PrepackManagement";
 import PrepackPlanView from "../components/PrepackPlanView";
 import PackedComboHistory from "../components/PackedComboHistory";
+import ShiftCheckHistory from "../components/ShiftCheckHistory";
 import ShiftComboCheckRows from "../components/ShiftComboCheckRows";
 import { usePackedComboCheck } from "../lib/hooks/usePackedComboCheck";
 import { COUNT_SHORTAGE_REASONS } from "../lib/packedComboCheck";
@@ -876,7 +877,7 @@ export default function HandlingUnits({ onExit, initialTab = "units" }: { onExit
   useEffect(() => {
     moduleContentRef.current?.scrollTo({ top: 0, left: 0 });
   }, [activeModuleTab]);
-  const [historyScope, setHistoryScope] = useState<"units" | "prepack">(initialTab);
+  const [historyScope, setHistoryScope] = useState<"units" | "prepack" | "checks">(initialTab);
   const [prepackCreateRequest, setPrepackCreateRequest] = useState(0);
   const [prepackWorkOpen, setPrepackWorkOpen] = useState(false);
   const canCreatePrepack = canCreatePackagePacking(user?.role, false);
@@ -3664,7 +3665,7 @@ export default function HandlingUnits({ onExit, initialTab = "units" }: { onExit
             <button type="button" role="tab" id="hu-tab-history" aria-controls="hu-module-content" aria-selected={activeModuleTab === "history"} className={`hu-module-tab ${activeModuleTab === "history" ? "is-active" : ""}`} onClick={() => setActiveModuleTab("history")}>Lịch sử</button>
           </div>
           <div ref={moduleContentRef} className="hu-tab-content" id="hu-module-content" role="tabpanel" aria-labelledby={`hu-tab-${activeModuleTab}`}>
-          {activeModuleTab === "history" && <div className="hu-history-scope"><Segmented value={historyScope} onChange={value => setHistoryScope(value as "units" | "prepack")} options={[{ value: "units", label: "Kiện hàng" }, { value: "prepack", label: "Đóng gói sẵn" }]} /></div>}
+          {activeModuleTab === "history" && <div className="hu-history-scope"><Segmented value={historyScope} onChange={value => setHistoryScope(value as "units" | "prepack" | "checks")} options={[{ value: "units", label: "Kiện hàng" }, { value: "prepack", label: "Đóng gói sẵn" }, { value: "checks", label: "Kiểm cuối ca" }]} /></div>}
           {prepackWorkOpen && canCreatePrepack && prepackWorkMode === "create" && <div hidden>
             <PrepackManagement embedded view="report" createRequest={prepackCreateRequest} onCreateHandled={() => setPrepackCreateRequest(0)} onCreateClosed={closePrepackWork} sourceUnits={workspace.register.map(unit => ({ id: unit.id, skuName: unit.skuName, unitName: unit.unitName, status: unit.status, currentPcs: unit.currentPcs, packageType: unit.packageType }))} />
           </div>}
@@ -3673,6 +3674,8 @@ export default function HandlingUnits({ onExit, initialTab = "units" }: { onExit
           </Modal>
           {activeModuleTab === "targets" ? (
             <PrepackManagement view="report" sourceUnits={workspace.register.map(unit => ({ id: unit.id, skuName: unit.skuName, unitName: unit.unitName, status: unit.status, currentPcs: unit.currentPcs, packageType: unit.packageType }))} />
+          ) : activeModuleTab === "history" && historyScope === "checks" ? (
+            <ShiftCheckHistory units={workspace.register} currentNumbers={displaySequenceByUnitId} />
           ) : (activeModuleTab === "prepack" || (activeModuleTab === "history" && historyScope === "prepack")) ? (
             activeModuleTab === "history" ? <PackedComboHistory workHistory={<PrepackManagement view="history" sourceUnits={workspace.register.map(unit => ({ id: unit.id, skuName: unit.skuName, unitName: unit.unitName, status: unit.status, currentPcs: unit.currentPcs, packageType: unit.packageType }))} />} /> : <PrepackPlanView lots={workspace.packedInventory} catalog={workspace.catalog} canCount={Boolean(user?.username)} onCounted={() => void loadWorkspace(true)} canEditPlan={isAdmin && !isRolePreview} canCreate={canCreatePrepack && (isAdmin || user?.role === "manager")} onCreate={() => openPrepackWork(true)} refreshToken={workspace.packedInventory} />
           ) : selected ? (

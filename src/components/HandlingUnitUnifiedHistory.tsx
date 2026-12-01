@@ -5,6 +5,7 @@ import { useSkuStockLedger } from "../lib/hooks/useSkuStockLedger";
 import { useHandlingUnitCheckHistory } from "../lib/hooks/useHandlingUnitCheckHistory";
 import { buildUnifiedHistory, historyPackageIdentity, mergeCheckHistory, isCheckHistory, type UnifiedHistoryRow } from "../lib/handlingUnitUnifiedHistory";
 import type { HandlingUnitHistoryEntry } from "../lib/handlingUnitHistory";
+import HistoryDateRange from "./HistoryDateRange";
 
 type Props = {
   sku: string;
@@ -79,8 +80,7 @@ export default function HandlingUnitUnifiedHistory({ sku, unitCode, entries, uni
       <div className="hu-movement-history-filters">
         <Input allowClear prefix={<SearchOutlined />} placeholder="Tìm kiện số, mã kiện, chứng từ, nhân viên..." value={search} onChange={event => setSearch(event.target.value)} />
         <Select aria-label="Loại giao dịch" value={typeFilter} onChange={setTypeFilter} options={[{ value: "all", label: "Tất cả thao tác" }, { value: "checks", label: "Kiểm cuối ca" }, ...types.map(type => ({ value: type, label: type }))]} style={{ width: 185 }} />
-        <Input aria-label="Từ ngày" type="date" value={fromDate} onChange={event => setFromDate(event.target.value)} style={{ width: 140 }} />
-        <Input aria-label="Đến ngày" type="date" value={toDate} onChange={event => setToDate(event.target.value)} style={{ width: 140 }} />
+        <HistoryDateRange from={fromDate} to={toDate} onChange={(from, to) => { setFromDate(from); setToDate(to); }} />
         {unitCode && <Button type={selectedOnly ? "primary" : "default"} aria-pressed={selectedOnly} onClick={() => setSelectedOnly(value => !value)}>Chỉ {selectedLabel.toLocaleLowerCase("vi")}</Button>}
       </div>
       <Table<UnifiedHistoryRow>
@@ -92,7 +92,7 @@ export default function HandlingUnitUnifiedHistory({ sku, unitCode, entries, uni
         loading={loading}
         scroll={{ x: 850 }}
         locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="Chưa có lịch sử phù hợp" /> }}
-        pagination={{ pageSize: 5, size: "small", showSizeChanger: false, showTotal: total => `${total} dòng gần đây` }}
+        pagination={{ defaultPageSize: 20, pageSizeOptions: [10, 20, 50], size: "small", showSizeChanger: true, showTotal: total => `${total} dòng gần đây` }}
         expandable={{
           showExpandColumn: false,
           expandedRowKeys: expanded,

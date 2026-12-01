@@ -1726,6 +1726,13 @@
     overflow-y: auto;
 }
 
+/* Employee detail popup (A–D rows): wider and taller than the hover popover. */
+.att-staff-detail-modal .att-staff-breakdown-popover { width: 100%; }
+.att-staff-detail-modal .att-staff-popover-items { max-height: min(60vh, 560px); padding-right: 6px; }
+.att-staff-detail-modal .att-staff-popover-item,
+.att-staff-detail-modal .att-staff-popover-total { font-size: 14px; padding: 10px 0; }
+.att-staff-detail-modal .att-staff-popover-hint { font-size: 12px; }
+
 .att-staff-popover-item,
 .att-staff-popover-total {
     display: flex;
@@ -1865,6 +1872,44 @@
 .att-staff-equation .is-positive { color: #059669; }
 .att-staff-equation .is-negative { color: #ef233c; }
 .att-staff-equation strong { color: #f05a17; font-size: 16px; }
+
+/* A + B − C − D = E summary, in the staff page's own palette. */
+.att-staff-summary {
+    flex: 1;
+    max-width: 520px;
+    border: 1px solid #e4e8ef;
+    border-radius: 12px;
+    overflow: hidden;
+    background: #fff;
+    color: #172033;
+    font-size: 13px;
+}
+.att-staff-summary-row {
+    display: grid;
+    grid-template-columns: 34px 1fr auto;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 14px 7px 0;
+    border-top: 1px solid #eef1f5;
+}
+.att-staff-summary-row:first-child { border-top: none; }
+.att-staff-summary-row b {
+    align-self: stretch;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #667085;
+    font-weight: 800;
+    border-right: 1px solid #eef1f5;
+}
+.att-staff-summary-row span { color: #344054; font-weight: 600; }
+.att-staff-summary-row strong { font-weight: 800; white-space: nowrap; text-align: right; }
+.att-staff-summary-row.is-positive strong { color: #087a52; }
+.att-staff-summary-row.is-negative strong { color: #c62828; }
+.att-staff-summary-row.is-hold strong { color: #d48806; }
+.att-staff-summary-row.is-total { background: #f7f9fc; padding-top: 10px; padding-bottom: 10px; }
+.att-staff-summary-row.is-total span { color: #172033; font-weight: 800; }
+.att-staff-summary-row.is-total strong { color: #172033; font-size: 17px; }
 
 .att-staff-footer .ant-btn-primary {
     min-width: 180px;
@@ -2362,6 +2407,10 @@
 
 .att-staff-breakdown-row.is-positive .att-staff-row-value { color: #087a52; }
 .att-staff-breakdown-row.is-negative .att-staff-row-value { color: #c62828; }
+/* D. Tạm giữ: amber, not counted as paid yet. */
+.att-staff-breakdown-row.is-hold .att-staff-row-value { color: #d48806; }
+.att-staff-breakdown-row.is-hold .att-staff-row-track span { background: #faad14; }
+.att-staff-equation .is-hold { color: #d48806; }
 
 .att-staff-row-value-icon {
     color: currentColor;
@@ -5819,6 +5868,21 @@ body:has(.role-preview-banner) .att-payslip-modal-detail .ps-modal-detail-mode {
 .ps-audit-ledger-table th:nth-child(6),
 .ps-audit-ledger-table td:nth-child(6) { white-space: nowrap; overflow-wrap: normal; word-break: keep-all; }
 .ps-audit-ledger-table td:last-child { text-align: right; white-space: nowrap; }
+
+/* Trả / Tạm giữ / Trừ: compact status under the description, full reason for the employee. */
+.ps-bonus-decision { margin-top: 4px; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; }
+.ps-bonus-decision-reason { color: #8c8c8c; font-size: 11px; line-height: 1.35; }
+.ps-audit-ledger-table.is-editing .ps-bonus-decision-reason { max-width: 260px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ps-bonus-struck { display: block; color: #8c8c8c; font-weight: 400; }
+/* Sửa phiếu lương: selectable rows and one toolbar above the table. */
+.ps-audit-ledger-table tr.ps-bonus-row { cursor: pointer; }
+.ps-audit-ledger-table tr.ps-bonus-row:hover td { background: #f5f9ff; }
+.ps-audit-ledger-table tr.ps-bonus-row.is-selected td { background: #e6f4ff; }
+.ps-bonus-toolbar { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-height: 44px; margin-bottom: 8px; padding: 6px 12px; border: 1px solid #d9e2ec; border-radius: 8px; background: #fafcff; color: #44546f; font-size: 13px; }
+.ps-bonus-toolbar.is-active { border-color: #91caff; background: #e6f4ff; color: #0b1f4d; }
+.ps-bonus-toolbar-spacer { flex: 1; }
+.ps-bonus-toolbar-hint { color: #8c8c8c; font-size: 12px; }
+.ps-bonus-toolbar-warning { color: #d46b08; font-size: 12px; font-weight: 600; }
 .ps-audit-step { display: inline-grid; width: 25px; height: 25px; place-items: center; border: 1px solid #cbd9e8; border-radius: 50%; background: #f8fbff; color: #12224d; font-weight: 800; }
 .ps-audit-step-positive { border-color: #92dec1; color: #059669; background: #effcf7; }
 .ps-audit-step-negative { border-color: #ffc4ce; color: #ed3655; background: #fff3f5; }
@@ -5834,6 +5898,37 @@ body:has(.role-preview-banner) .att-payslip-modal-detail .ps-modal-detail-mode {
 .ps-audit-final td { border: 1px solid #45bd91; background: #ebfaf4; color: #008b5b !important; font-size: 15px; font-weight: 800; }
 .ps-audit-final td:first-child { color: #fff !important; background: #0ca574; text-align: center; }
 .ps-audit-final td:last-child { font-size: 19px; }
+/* End-of-payslip summary A, B, C share the final-row green; D stays the strongest. */
+.ps-audit-final.ps-summary-line td { font-size: 13px; font-weight: 700; padding-top: 8px; padding-bottom: 8px; }
+.ps-audit-final.ps-summary-line td:last-child { font-size: 15px; }
+.ps-audit-final.ps-summary-line.is-expandable { cursor: pointer; }
+.ps-audit-final.ps-summary-line.is-expandable:hover td { background: #dff5ec; }
+.ps-summary-caret { display: inline-block; width: 16px; color: #0ca574; }
+.ps-summary-detail td { padding: 6px 14px; border: 1px solid #c9ecdd; background: #f6fcf9; color: #2d5a47; font-size: 12px; }
+.ps-summary-detail td:nth-child(2) { padding-left: 36px; white-space: normal; }
+.ps-summary-detail td:last-child { text-align: right; white-space: nowrap; font-weight: 600; color: #0b7a54; }
+.ps-summary-detail small { color: #7a8f86; }
+.ps-summary-detail.is-minus td:last-child { color: #e11d48; }
+.ps-summary-detail.is-hold td:last-child { color: #d46b08; }
+/* Summary colours: A base = blue, B bonus = green, C fines = red, D hold = amber, E stays the final green. */
+.ps-audit-final.ps-summary-a td { border-color: #91caff; background: #eef6ff; color: #0958d9 !important; }
+.ps-audit-final.ps-summary-a td:first-child { background: #1677ff; color: #fff !important; }
+.ps-audit-final.ps-summary-a.is-expandable:hover td { background: #e0efff; }
+.ps-summary-detail.ps-summary-a td { border-color: #d6e8ff; background: #f7fbff; color: #2f4f7f; }
+.ps-summary-detail.ps-summary-a td:last-child { color: #0958d9; }
+.ps-audit-final.ps-summary-c td { border-color: #ffa39e; background: #fff1f0; color: #cf1322 !important; }
+.ps-audit-final.ps-summary-c td:first-child { background: #f5222d; color: #fff !important; }
+.ps-audit-final.ps-summary-c.is-expandable:hover td { background: #ffe5e3; }
+.ps-summary-detail.ps-summary-c td { border-color: #ffd8d6; background: #fffafa; color: #7a2e2e; }
+.ps-summary-detail.ps-summary-c td:last-child { color: #cf1322; }
+.ps-audit-final.ps-summary-d td { border-color: #ffd666; background: #fffbe6; color: #ad6800 !important; }
+.ps-audit-final.ps-summary-d td:first-child { background: #faad14; color: #fff !important; }
+.ps-audit-final.ps-summary-d.is-expandable:hover td { background: #fff3c4; }
+.ps-summary-detail.ps-summary-d td { border-color: #ffe58f; background: #fffdf2; color: #6b5100; }
+.ps-summary-detail.ps-summary-d td:last-child { color: #ad6800; }
+.ps-summary-a .ps-summary-caret { color: #1677ff; }
+.ps-summary-c .ps-summary-caret { color: #f5222d; }
+.ps-summary-d .ps-summary-caret { color: #d48806; }
 .ps-audit-bottom { display: flex; justify-content: flex-end; gap: 10px; align-items: stretch; margin-top: 16px; padding: 14px 0 10px; border-top: 1px solid #dfe8f1; }
 .ps-audit-qr-card { display: flex; align-items: center; gap: 13px; min-width: 280px; }
 .ps-audit-qr-card > div:first-child { padding: 7px; border: 1px solid #dbe5ef; border-radius: 6px; background: #fff; }
@@ -7546,3 +7641,22 @@ body:has(.role-preview-banner) .ps-modal-detail-mode { max-height: calc(100vh - 
 .packing-level-option__row { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; }
 .packing-level-option__name { display: inline-flex; align-items: center; white-space: nowrap; }
 .packing-level-option__dot { display: inline-block; flex: none; width: 9px; height: 9px; border-radius: 50%; margin-right: 8px; }
+
+/* Công nợ tạm giữ (admin, Tổng quát): one slim box for the month being viewed. */
+.att-hold-debts { margin: 0 0 12px; padding: 6px 14px; border: 1px solid #ffe58f; border-left: 4px solid #faad14; border-radius: 8px; background: #fffdf5; font-size: 13px; }
+.att-hold-debts__title { display: flex; justify-content: space-between; align-items: center; padding: 4px 0; color: #ad6800; font-weight: 700; }
+.att-hold-debts__title span { color: #d48806; }
+.att-hold-debts__row { display: grid; grid-template-columns: minmax(140px, 1fr) auto 220px auto; align-items: center; gap: 12px; padding: 4px 0; border-top: 1px solid #fff1c2; }
+.att-hold-debts__name { color: #172033; font-weight: 600; }
+.att-hold-debts__amount { color: #d48806; font-weight: 700; white-space: nowrap; cursor: help; }
+.att-hold-debts__amount small { color: #8c8c8c; font-weight: 400; }
+.att-hold-debts__due { color: #8c6d1f; font-size: 12px; white-space: nowrap; }
+.att-hold-debts__due.is-overdue { color: #cf1322; font-weight: 600; }
+.att-hold-debts__actions { white-space: nowrap; }
+.att-hold-debts__actions .ant-btn { padding: 0 4px; }
+
+/* Xác nhận đúng lương (employee screen). */
+.att-staff-footer-actions { display: flex; flex-direction: column; align-items: stretch; gap: 8px; min-width: 180px; }
+.att-staff-confirm-btn { border-color: #0ca574; color: #087a52; font-weight: 700; }
+.att-staff-confirm-tag { margin-inline-end: 0; text-align: center; padding: 4px 8px; font-weight: 600; }
+.att-staff-confirm-note { color: #8c8c8c; font-size: 12px; text-align: center; }

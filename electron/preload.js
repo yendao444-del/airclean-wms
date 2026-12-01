@@ -215,6 +215,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     handlingUnits: {
         getCheckHistory: (options) => ipcRenderer.invoke('handlingUnits:getCheckHistory', options),
         getWorkspace: (options) => ipcRenderer.invoke('handlingUnits:getWorkspace', options),
+        getShiftCheckHistory: (data) => ipcRenderer.invoke('handlingUnits:getShiftCheckHistory', data),
         getReconciliation: (sku) => ipcRenderer.invoke('handlingUnits:getReconciliation', sku),
         confirmReconciliation: (data) => ipcRenderer.invoke('handlingUnits:confirmReconciliation', data),
         createUnits: (records) => ipcRenderer.invoke('handlingUnits:createUnits', records),
@@ -632,6 +633,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
         updateLeaveStatus: (data) => ipcRenderer.invoke('attendance:updateLeaveStatus', data),
         updateWorkSchedule: (data) => ipcRenderer.invoke('attendance:updateWorkSchedule', data),
         updatePayrollOverride: (data) => ipcRenderer.invoke('attendance:updatePayrollOverride', data),
+        updateBonusDecision: (data) => ipcRenderer.invoke('attendance:updateBonusDecision', data),
+        confirmPayslip: (data) => ipcRenderer.invoke('attendance:confirmPayslip', data),
         updatePayrollLock: (data) => ipcRenderer.invoke('attendance:updatePayrollLock', data),
         updatePackingCommission: (data) => ipcRenderer.invoke('attendance:updatePackingCommission', data),
         createFine: (data) => ipcRenderer.invoke('attendance:createFine', data),
