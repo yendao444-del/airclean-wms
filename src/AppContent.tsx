@@ -47,6 +47,7 @@ import NotificationBell from './components/NotificationBell';
 const GlobalTaskAlerts = lazy(() => import('./components/GlobalTaskAlerts'));
 const HeaderTaskTicker = lazy(() => import('./components/HeaderTaskTicker'));
 const GlobalNotificationPopup = lazy(() => import('./components/GlobalNotificationPopup'));
+const PayslipReconfirmPrompt = lazy(() => import('./components/PayslipReconfirmPrompt'));
 const NotificationCenter = lazy(() => import('./pages/NotificationCenter'));
 import { useNotificationInbox } from './lib/useNotificationInbox';
 
@@ -744,6 +745,7 @@ function AppContent() {
                         onMarkRead={notificationInbox.markRead}
                         onAcknowledge={notificationInbox.acknowledge}
                     />
+                    {!isRolePreview && !isNotificationUiTest && <PayslipReconfirmPrompt key={actualUser?.id ?? 'guest'} />}
                 </Suspense>
                 {/* ── Custom Title Bar ── */}
                 <div className="app-titlebar" style={{

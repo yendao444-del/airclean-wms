@@ -55,4 +55,34 @@ async function confirmPayslip(client, payload = {}, { actor, now: nowOverride } 
   });
 }
 
-module.exports = { confirmPayslip, payslipLockIdentity: lockIdentity };
+// Read-only. Months this user confirmed whose locked payslip now shows a
+// different amount (unlocked, edited and locked again). While a month is
+// unlocked nothing is reported: the employee is asked once it is re-locked.
+// loadSnapshot(lock) returns the frozen payroll snapshot ({ rows }) of a lock.
+async function findPayslipReconfirmNotices(data = {}, username, loadSnapshot) {
+  const user = normalizeUser(username);
+  const employees = Array.isArray(data.employees) ? data.employees : [];
+  const matches = employees.filter(item => normalizeUser(item?.username) === user);
+  if (!user || matches.length !== 1) return [];
+  const empId = Number(matches[0].id);
+  const locks = Array.isArray(data.lockedPeriods) ? data.lockedPeriods : [];
+  const confirmations = data.payslipConfirmations && typeof data.payslipConfirmations === 'object' && !Array.isArray(data.payslipConfirmations)
+    ? Object.values(data.payslipConfirmations) : [];
+  const notices = [];
+  for (const confirmation of confirmations) {
+    if (Number(confirmation?.empId) !== empId) continue;
+    const lock = locks.find(item => item && bangkokMonth(item.start) === confirmation.periodKey);
+    if (!lock) continue;
+    let snapshot;
+    try { snapshot = await loadSnapshot(lock); } catch { continue; }
+    const row = (Array.isArray(snapshot?.rows) ? snapshot.rows : []).find(item => Number(item?.id) === empId);
+    if (!row || !Number.isFinite(Number(row.finalSalary))) continue;
+    const finalSalary = Math.round(Number(row.finalSalary));
+    const confirmedSalary = Math.round(Number(confirmation.finalSalary));
+    if (confirmation.lockedAt === lockIdentity(lock) && confirmedSalary === finalSalary) continue;
+    notices.push({ periodKey: confirmation.periodKey, confirmedSalary, finalSalary, confirmedAt: confirmation.confirmedAt || null });
+  }
+  return notices.sort((a, b) => a.periodKey.localeCompare(b.periodKey));
+}
+
+module.exports = { confirmPayslip, findPayslipReconfirmNotices, payslipLockIdentity: lockIdentity };

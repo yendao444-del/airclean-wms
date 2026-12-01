@@ -382,6 +382,9 @@ function calculateAttendanceRewardSummary({ employee, logs = [], employees = [],
       ...waiver,
       used: Boolean(usedWaiver),
       usedAt: usedWaiver?.waivedAt || null,
+      // A revoked credit still counts as this period's credit, so no new
+      // waiver is granted, but its fine is charged again.
+      revoked: Boolean(usedWaiver?.revokedAt),
       available: waiver.eligible && !usedWaiver,
     },
     monthly,

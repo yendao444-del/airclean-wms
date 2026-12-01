@@ -635,6 +635,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
         updatePayrollOverride: (data) => ipcRenderer.invoke('attendance:updatePayrollOverride', data),
         updateBonusDecision: (data) => ipcRenderer.invoke('attendance:updateBonusDecision', data),
         confirmPayslip: (data) => ipcRenderer.invoke('attendance:confirmPayslip', data),
+        getPayslipReconfirmNotices: () => ipcRenderer.invoke('attendance:getPayslipReconfirmNotices'),
         updatePayrollLock: (data) => ipcRenderer.invoke('attendance:updatePayrollLock', data),
         updatePackingCommission: (data) => ipcRenderer.invoke('attendance:updatePackingCommission', data),
         createFine: (data) => ipcRenderer.invoke('attendance:createFine', data),

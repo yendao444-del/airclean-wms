@@ -1,5 +1,5 @@
 import dayjs from 'dayjs';
-import { HOLD_AUTO_DEDUCT_GRACE_DAYS, holdAutoDeductAt, type DecidedBonusLine } from './payrollBonusDecisions';
+import { HOLD_FULL_DAYS, HOLD_HALF_DAYS, holdDueText, releasedShare, type DecidedBonusLine } from './payrollBonusDecisions';
 
 // End-of-payslip summary: A (base) + B (all bonuses earned) − C (fines,
 // deductions, deducted bonuses) − D (bonuses on hold) = E. E must equal finalSalary.
@@ -41,14 +41,19 @@ export function buildPayslipSummary(row: PayslipSummaryInput, opts: { fines?: Ar
                 const decision = line.decision;
                 const on = decision?.resolvedAt ? ` ${dayjs(decision.resolvedAt).format('DD/MM/YYYY')}` : '';
                 const state: HoldState = decision?.resolution === 'released' ? 'released' : decision?.resolution === 'deducted' || line.autoDeducted ? 'deducted' : line.expired ? 'overdue' : 'open';
-                const status = { open: `hạn ${dayjs(decision?.deadline).format('DD/MM/YYYY')}`,
-                    overdue: `quá hạn ${dayjs(decision?.deadline).format('DD/MM/YYYY')} — tự trừ sau ${holdAutoDeductAt(decision)?.format('DD/MM/YYYY') || ''}`,
-                    released: `đã trả lại riêng${on}`,
-                    deducted: line.autoDeducted ? `tự trừ do quá hạn ${HOLD_AUTO_DEDUCT_GRACE_DAYS} ngày` : `đã trừ${on}` }[state];
+                const share = releasedShare(decision) < 1 ? ` ${Math.round(releasedShare(decision) * 100)}%` : '';
+                const status = { open: holdDueText(decision).toLocaleLowerCase('vi'),
+                    overdue: holdDueText(decision).toLocaleLowerCase('vi'),
+                    released: `đã trả lại riêng${share}${on}`,
+                    deducted: line.autoDeducted ? `tự trừ do quá ${HOLD_HALF_DAYS} ngày` : `đã trừ${on}` }[state];
                 heldItems.push({ label: line.label, amount, count: 1, state, note: [status, reason].filter(Boolean).join(' · ') });
             }
             if (line.status === 'deduct') deductedItems.push({ label: line.label, amount, count: 1,
-                note: [line.expired && line.decision?.action === 'hold' && !line.decision.resolution ? `tự trừ do quá hạn ${HOLD_AUTO_DEDUCT_GRACE_DAYS} ngày` : '', reason].filter(Boolean).join(' · ') });
+                note: [line.expired && line.decision?.action === 'hold' && !line.decision.resolution ? `tự trừ do quá ${HOLD_HALF_DAYS} ngày` : '', reason].filter(Boolean).join(' · ') });
+            // Released after day 10: only half was paid, the rest is deducted.
+            const unpaid = line.status === 'pay' ? amount - num(line.paid ?? amount) : 0;
+            if (unpaid > 0) deductedItems.push({ label: line.label, amount: unpaid, count: 1,
+                note: [`trả lại sau ${HOLD_FULL_DAYS} ngày, chỉ nhận ${Math.round(releasedShare(line.decision) * 100)}%`, reason].filter(Boolean).join(' · ') });
         }
     } else {
         // Statements frozen before per-line decisions existed.

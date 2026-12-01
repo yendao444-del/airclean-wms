@@ -289,7 +289,7 @@ const workdayPolicyPromise = import("./attendance-workday-policy.mjs");
 const { updateAttendanceBranches } = require("./attendance-branch-store.cjs");
 const { readSalesBonusSettings, saveSalesBonusSettings, readPackingIncomeSettings, savePackingIncomeSettings } = require("./attendance-sales-bonus-settings.cjs");
 const { saveBonusDecision } = require("./attendance-bonus-decisions.cjs");
-const { confirmPayslip } = require("./attendance-payslip-confirmations.cjs");
+const { confirmPayslip, findPayslipReconfirmNotices } = require("./attendance-payslip-confirmations.cjs");
 const { appendShiftCheckLedger, readShiftCheckHistory } = require("./handling-unit-shift-check-ledger.cjs");
 const { saveAttendanceAutosave } = require("./attendance-autosave-store.cjs");
 const { deleteAttendanceFines } = require("./attendance-bulk-delete-fines.cjs");
@@ -33298,6 +33298,34 @@ ipcMain.handle("attendance:updatePackingIncomeSettings", async (_event, payload 
     return { success: true, data };
   } catch (error) {
     console.error("❌ attendance:updatePackingIncomeSettings error:", error.message);
+    return { success: false, error: error.message };
+  }
+});
+
+// Read-only: payslips this employee confirmed that changed after an unlock and
+// re-lock. The renderer shows a pop-up asking them to confirm again.
+ipcMain.handle("attendance:getPayslipReconfirmNotices", async () => {
+  try {
+    requireRole("admin", "manager", "staff");
+    if (!prisma) throw new Error("Prisma not available");
+    const rows = await prisma.$queryRaw`
+      SELECT json_build_object(
+        'employees', "value"::json->'employees',
+        'lockedPeriods', "value"::json->'lockedPeriods',
+        'payslipConfirmations', "value"::json->'payslipConfirmations'
+      )::text AS "value"
+      FROM "AppConfig" WHERE "key" = 'attendanceData' LIMIT 1
+    `;
+    const data = rows?.[0]?.value ? JSON.parse(rows[0].value) : {};
+    const notices = await findPayslipReconfirmNotices(data, currentSession?.username, async (period) => {
+      const snapshotKey = String(period?.snapshotKey || "").trim() || getAttendanceLockedSnapshotKey(period);
+      if (snapshotKey !== getAttendanceLockedSnapshotKey(period)) throw new Error("Khóa snapshot kỳ lương không hợp lệ.");
+      const record = await prisma.appConfig.findUnique({ where: { key: snapshotKey }, select: { value: true } });
+      return readAttendanceLockedSnapshotRecord(record, period);
+    });
+    return { success: true, data: notices };
+  } catch (error) {
+    console.error("❌ attendance:getPayslipReconfirmNotices error:", error);
     return { success: false, error: error.message };
   }
 });

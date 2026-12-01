@@ -4,7 +4,7 @@ import { fineBulkSelectionKey, fineBulkDeleteItem, applyBulkFineDeletions } from
 import { groupPayslipFines } from '../lib/payslipFineGroups';
 import { accruedBonusItems, summarizeBonusItems } from '../lib/payrollBonusBreakdown';
 import { buildPayslipSummary } from '../lib/payslipSummary';
-import { applyBonusDecisions, bonusRecordLineKey, describeBonusDecision, HOLD_AUTO_DEDUCT_GRACE_DAYS, holdAutoDeductAt, isOpenHold, overlayCurrentDecisions, PACKING_LINE_KEY, SALES_LINE_KEY, type BonusDecisionMap, type DecidedBonusLine } from '../lib/payrollBonusDecisions';
+import { applyBonusDecisions, bonusRecordLineKey, describeBonusDecision, HOLD_FULL_DAYS, HOLD_HALF_DAYS, holdDueText, holdPhase, holdReleaseRatio, isOpenHold, overlayCurrentDecisions, releasedShare, PACKING_LINE_KEY, SALES_LINE_KEY, type BonusDecisionMap, type DecidedBonusLine } from '../lib/payrollBonusDecisions';
 import { isApprovedDayOff, isExcusedDailyWorkFine, dailyFineWorkDate } from '../../electron/attendance-workday-policy.mjs';
 import { awaitPackingRequest, packingRequestIdentity } from '../lib/packingRequest';
 import { Medal } from '@phosphor-icons/react';
@@ -561,7 +561,14 @@ interface FineWaiverRecord {
     fine: FineRecord;
     waivedAt: string;
     reason: string;
+    // Admin took the credit back: the fine is charged again, and the record
+    // stays so the period cannot earn a second credit.
+    revokedAt?: string;
+    revokedBy?: string;
+    revokeReason?: string;
 }
+
+const isActiveFineWaiver = (waiver: FineWaiverRecord | null | undefined) => Boolean(waiver) && !waiver!.revokedAt;
 
 interface AttendanceLog {
     empId: number;
@@ -6480,7 +6487,7 @@ export default function Attendance() {
 
     // August 2026 policy: keep history intact, but deduct only late-arrival fines.
     const liveOverviewFines = useMemo(() => {
-        const waived = (fine: FineRecord) => fineWaivers.some(item =>
+        const waived = (fine: FineRecord) => fineWaivers.filter(isActiveFineWaiver).some(item =>
             (fine.id && item?.fine?.id === fine.id)
             || (fine.attendanceLogId && item?.fine?.attendanceLogId === fine.attendanceLogId)
             || getFineContentKey(item?.fine) === getFineContentKey(fine)
@@ -7441,7 +7448,6 @@ const openConfigModal = () => {
     const askBonusDecision = (empId: number, items: BonusPick[], op: 'hold' | 'deduct') => {
         if (!items.length) return;
         let reason = '';
-        let deadline = dayjs().add(2, 'day');
         const total = items.reduce((sum, item) => sum + item.amount, 0);
         Modal.confirm({
             title: bonusPickTitle(op === 'hold' ? 'Tạm giữ' : 'Trừ', items),
@@ -7454,13 +7460,13 @@ const openConfigModal = () => {
                     <div style={{ marginBottom: 4 }}>Lý do{items.length > 1 ? ' (áp dụng cho tất cả)' : ''} <span style={{ color: '#ff4d4f' }}>*</span></div>
                     <Input.TextArea autoFocus rows={2} maxLength={300} placeholder={op === 'hold' ? 'VD: Chưa hoàn thành kiểm kho khu B' : 'VD: Không hoàn thành tốt công việc'}
                         onChange={event => { reason = event.target.value; }} />
-                    {op === 'hold' && <>
-                        <div style={{ margin: '10px 0 4px' }}>Hạn hoàn thành <span style={{ color: '#ff4d4f' }}>*</span></div>
-                        <DatePicker style={{ width: '100%' }} format="DD/MM/YYYY" allowClear={false} defaultValue={deadline}
-                            disabledDate={current => Boolean(current) && current.isBefore(dayjs(), 'day')}
-                            onChange={value => { if (value) deadline = value; }} />
-                        <div style={{ marginTop: 6, fontSize: 12, color: '#8c8c8c' }}>Quá hạn 5 ngày mà chưa xử lý thì khoản này tự động Trừ. Khi chốt kỳ, khoản chưa xử lý chuyển thành công nợ tạm giữ.</div>
-                    </>}
+                    {op === 'hold' && (
+                        <div style={{ marginTop: 10, padding: '8px 10px', background: '#fffbe6', border: '1px solid #ffe58f', borderRadius: 6, fontSize: 13 }}>
+                            Hoàn thành trong {HOLD_FULL_DAYS} ngày (đến <b>{dayjs().add(HOLD_FULL_DAYS, 'day').format('DD/MM')}</b>): nhận đủ.<br />
+                            Từ ngày {HOLD_FULL_DAYS + 1} đến ngày {HOLD_HALF_DAYS} (đến <b>{dayjs().add(HOLD_HALF_DAYS, 'day').format('DD/MM')}</b>): chỉ nhận 50%.<br />
+                            Quá {HOLD_HALF_DAYS} ngày: mất, hệ thống tự trừ.
+                        </div>
+                    )}
                 </div>
             ),
             okText: op === 'hold' ? 'Tạm giữ' : 'Trừ',
@@ -7470,7 +7476,7 @@ const openConfigModal = () => {
                 if (!reason.trim()) { message.error('Cần nhập lý do.'); throw new Error('missing reason'); }
                 const ok = await submitBonusDecision(empId, items.map(item => item.key), op, {
                     reason: reason.trim(),
-                    ...(op === 'hold' ? { deadline: deadline.format('YYYY-MM-DD'), lineInfo: Object.fromEntries(items.map(item => [item.key, { amount: item.amount, label: item.label }])) } : {}),
+                    ...(op === 'hold' ? { lineInfo: Object.fromEntries(items.map(item => [item.key, { amount: item.amount, label: item.label }])) } : {}),
                 });
                 if (!ok) throw new Error('save failed');
             },
@@ -7479,10 +7485,16 @@ const openConfigModal = () => {
     const confirmBonusResolution = (empId: number, items: BonusPick[], op: 'release' | 'forfeit' | 'pay', periodKey?: string, afterLock = false) => {
         if (!items.length) return;
         const total = items.reduce((sum, item) => sum + item.amount, 0);
+        // Release pays 100% within 10 days of the hold, 50% on days 11-20.
+        const decisions = payrollOverrides[`${empId}_${periodKey || overviewDateRange[0].format('YYYY-MM')}`]?.bonusDecisions || {};
+        const releasePaid = items.reduce((sum, item) => sum + Math.round(item.amount * holdReleaseRatio(decisions[item.key])), 0);
+        const releaseNote = releasePaid < total
+            ? ` Đã quá ${HOLD_FULL_DAYS} ngày kể từ khi tạm giữ nên chỉ trả 50%: ${fmt(releasePaid)} (trừ ${fmt(total - releasePaid)}).`
+            : '';
         const copy = {
             release: afterLock
-                ? { verb: 'Trả lại', text: `Nhân viên đã hoàn thành. Xác nhận đã/ sẽ chuyển khoản riêng ${fmt(total)} cho nhân viên? Công nợ tạm giữ này sẽ về 0.`, ok: 'Trả lại' }
-                : { verb: 'Trả lại', text: `Nhân viên đã hoàn thành. Trả lại ${fmt(total)} vào lương kỳ này?`, ok: 'Trả lại' },
+                ? { verb: 'Trả lại', text: `Nhân viên đã hoàn thành.${releaseNote} Xác nhận đã/ sẽ chuyển khoản riêng ${fmt(releasePaid)} cho nhân viên? Công nợ tạm giữ này sẽ về 0.`, ok: 'Trả lại' }
+                : { verb: 'Trả lại', text: `Nhân viên đã hoàn thành.${releaseNote} Trả lại ${fmt(releasePaid)} vào lương kỳ này?`, ok: 'Trả lại' },
             forfeit: afterLock
                 ? { verb: 'Trừ', text: `Không hoàn thành. Trừ hẳn ${fmt(total)}? Công nợ tạm giữ này sẽ về 0.`, ok: 'Trừ' }
                 : { verb: 'Trừ hẳn', text: `Không đạt. Trừ hẳn ${fmt(total)} khỏi lương kỳ này?`, ok: 'Trừ hẳn' },
@@ -8273,13 +8285,12 @@ const openConfigModal = () => {
         // open hold becomes a công nợ tạm giữ settled later (Trả lại / Trừ).
         const heldTotal = pendingHolds.reduce((sum, item) => sum + item.line.amount, 0);
         const heldByEmployee = [...pendingHolds.reduce((groups, { name, line }) => {
-            const group = groups.get(name) || { name, total: 0, count: 0, deadline: '' };
+            const group = groups.get(name) || { name, total: 0, count: 0, due: '' };
             group.total += line.amount;
             group.count += 1;
-            const deadline = String(line.decision?.deadline || '');
-            if (deadline && (!group.deadline || deadline < group.deadline)) group.deadline = deadline;
+            if (!group.due) group.due = holdDueText(line.decision);
             return groups.set(name, group);
-        }, new Map<string, { name: string; total: number; count: number; deadline: string }>()).values()];
+        }, new Map<string, { name: string; total: number; count: number; due: string }>()).values()];
         Modal.confirm({
             title: 'Xác nhận chốt bảng lương',
             width: pendingHolds.length ? 540 : undefined,
@@ -8290,7 +8301,7 @@ const openConfigModal = () => {
                         <div style={{ margin: '0 0 12px', padding: '10px 12px', border: '1px solid #ffe58f', background: '#fffbe6', borderRadius: 8 }}>
                             <div style={{ marginBottom: 6 }}>Còn <b>{pendingHolds.length} khoản tạm giữ · {fmt(heldTotal)}</b>:</div>
                             <ul style={{ paddingLeft: 18, margin: '0 0 6px' }}>
-                                {heldByEmployee.map(group => <li key={group.name}>{group.name}: <b>{fmt(group.total)}</b> ({group.count} khoản{group.deadline ? `, hạn ${dayjs(group.deadline).format('DD/MM/YYYY')}` : ''})</li>)}
+                                {heldByEmployee.map(group => <li key={group.name}>{group.name}: <b>{fmt(group.total)}</b> ({group.count} khoản{group.due ? ` · ${group.due}` : ''})</li>)}
                             </ul>
                             <div style={{ fontSize: 13, color: '#6b5100' }}>Nhân viên được thanh toán ngay phần thực lĩnh. Khoản tạm giữ chuyển thành <b>công nợ tạm giữ</b>, xử lý sau bằng Trả lại (chuyển khoản riêng) hoặc Trừ.</div>
                         </div>
@@ -8468,7 +8479,15 @@ const openConfigModal = () => {
                 ) * (100 - attendanceWaiverMarkerPercent);
             const waiverUpgradeTarget = attendanceReward?.waiver?.upgradeStreakDays || attendanceRewardConfig?.waiverUpgradeStreakDays || 15;
             const waiverUpgradeMinutes = attendanceReward?.waiver?.upgradeLateMaxMinutes || attendanceRewardConfig?.waiverUpgradeLateMaxMinutes || 20;
-            const attendanceRewardNotice = attendanceReward?.waiver?.used
+            const attendanceRewardNotice = attendanceReward?.waiver?.revoked
+                ? {
+                    tone: 'is-used',
+                    eyebrow: 'QUYỀN LỢI TRONG KỲ',
+                    title: 'Lượt miễn phạt đã bị thu hồi',
+                    detail: 'Quản lý đã thu hồi lượt miễn của kỳ này; khoản phạt được tính lại.',
+                    minutes: attendanceReward.waiver.lateMaxMinutes,
+                }
+                : attendanceReward?.waiver?.used
                 ? {
                     tone: 'is-used',
                     eyebrow: 'QUYỀN LỢI TRONG KỲ',
@@ -8520,8 +8539,11 @@ const openConfigModal = () => {
                     <div className="att-staff-popover-action"><EyeOutlined /> Xem phiếu lương chi tiết bên dưới</div>
                 </div>
             );
-            // Same A + B − C − D = E split as the payslip summary.
+            // Staff view: A + B − C − D − E = F, with leave days (D) kept apart
+            // from fines (C). The amounts are the payslip summary's.
             const staffSummary = buildPayslipSummary(employee);
+            const staffLeave = Math.max(0, Number(employee.leaveDeduction) || 0);
+            const staffPenaltyTotal = staffSummary.deductionTotal - staffLeave;
             const fineLabel = (fine: FineRecord) => `${(isCurrentPeriodLocked ? fine.date : finePeriodDate(fine)) ? dayjs(isCurrentPeriodLocked ? fine.date : finePeriodDate(fine)).format('DD/MM') : 'Không ngày'} · ${fine.type || 'Phạt'}${fine.detail ? ` · ${isCurrentPeriodLocked ? fine.detail : fineDisplayDetail(fine)}` : ''}`;
             const rows: Array<{ letter: string; label: string; note: string; value: number; positive: boolean; hold?: boolean; ready: boolean; items: Array<{ label: string; amount: number }> }> = [
                 {
@@ -8549,20 +8571,28 @@ const openConfigModal = () => {
                     label: 'Phạt / khấu trừ',
                     note: [
                         employeeFines.length > 0 ? `${employeeFines.length} khoản phạt` : '',
-                        employee.leaveDeduction > 0 ? `nghỉ ${employee.absentDays || 0} ngày/ca` : '',
                         staffSummary.deductedItems.length > 0 ? `${staffSummary.deductedItems.length} khoản thưởng bị trừ` : '',
                     ].filter(Boolean).join(' · ') || 'Không có khấu trừ',
-                    value: staffSummary.deductionTotal,
+                    value: staffPenaltyTotal,
                     positive: false,
-                    ready: isFineAmountReady && isLeaveAmountReady,
+                    ready: isFineAmountReady,
                     items: [
                         ...employeeFines.map(fine => ({ label: fineLabel(fine), amount: fine.amount || 0 })),
-                        ...staffSummary.otherDeductions.map(item => ({ label: item.label, amount: item.amount })),
+                        ...staffSummary.otherDeductions.filter(item => item.label !== 'Khấu trừ nghỉ').map(item => ({ label: item.label, amount: item.amount })),
                         ...staffSummary.deductedItems.map(item => ({ label: `Thưởng bị trừ: ${item.label}${item.note ? ` · ${item.note}` : ''}`, amount: item.amount })),
                     ],
                 },
                 {
                     letter: 'D',
+                    label: 'Nghỉ',
+                    note: staffLeave > 0 ? `Nghỉ ${employee.absentDays || 0} ngày · trừ lương những ngày nghỉ` : 'Không nghỉ ngày nào',
+                    value: staffLeave,
+                    positive: false,
+                    ready: isLeaveAmountReady,
+                    items: staffLeave > 0 ? [{ label: `Nghỉ ${employee.absentDays || 0} ngày (tính theo ca)`, amount: staffLeave }] : [],
+                },
+                {
+                    letter: 'E',
                     label: 'Tạm giữ',
                     note: (() => {
                         const open = staffSummary.heldItems.filter(item => item.state === 'open' || item.state === 'overdue');
@@ -8570,7 +8600,14 @@ const openConfigModal = () => {
                         const deducted = staffSummary.heldItems.filter(item => item.state === 'deducted');
                         if (!staffSummary.heldItems.length) return 'Không có khoản tạm giữ';
                         return [
-                            open.length ? `Công ty đang tạm giữ ${fmt(open.reduce((sum, item) => sum + item.amount, 0))} — hoàn thành để được nhận` : '',
+                            open.length ? `Công ty đang tạm giữ ${fmt(open.reduce((sum, item) => sum + item.amount, 0))}${(() => {
+                                // Stage of the oldest open hold: 100% / 50% / lost.
+                                const oldest = ((employee.bonusLines || []) as DecidedBonusLine[])
+                                    .filter(line => line.status === 'hold' && line.decision && !line.decision.resolution)
+                                    .map(line => line.decision!)
+                                    .sort((x, y) => String(x.decidedAt || '').localeCompare(String(y.decidedAt || '')))[0];
+                                return oldest ? ` · ${holdDueText(oldest)}` : ' — hoàn thành để được nhận';
+                            })()}` : '',
                             released.length ? `Đã trả lại riêng ${fmt(released.reduce((sum, item) => sum + item.amount, 0))}` : '',
                             deducted.length ? `Đã trừ ${fmt(deducted.reduce((sum, item) => sum + item.amount, 0))}` : '',
                         ].filter(Boolean).join(' · ');
@@ -8698,15 +8735,16 @@ const openConfigModal = () => {
                                     {[
                                         { letter: 'A', label: 'Lương cơ bản', value: fmt(staffSummary.base), tone: '' },
                                         { letter: 'B', label: 'Thưởng', value: `+ ${fmt(staffSummary.bonusTotal)}`, tone: 'is-positive' },
-                                        { letter: 'C', label: 'Phạt / khấu trừ', value: `− ${fmt(staffSummary.deductionTotal)}`, tone: 'is-negative' },
-                                        { letter: 'D', label: 'Tạm giữ', value: `− ${fmt(staffSummary.held)}`, tone: 'is-hold' },
+                                        { letter: 'C', label: 'Phạt / khấu trừ', value: `− ${fmt(staffPenaltyTotal)}`, tone: 'is-negative' },
+                                        { letter: 'D', label: 'Nghỉ', value: `− ${fmt(staffLeave)}`, tone: 'is-negative' },
+                                        { letter: 'E', label: 'Tạm giữ', value: `− ${fmt(staffSummary.held)}`, tone: 'is-hold' },
                                     ].map(line => (
                                         <div key={line.letter} className={`att-staff-summary-row ${line.tone}`}>
                                             <b>{line.letter}</b><span>{line.label}</span><strong>{line.value}</strong>
                                         </div>
                                     ))}
                                     <div className="att-staff-summary-row is-total">
-                                        <b>E</b><span>Thực nhận = A + B − C − D</span><strong>{fmt(employee.finalSalary || 0)}</strong>
+                                        <b>F</b><span>Thực nhận = A + B − C − D − E</span><strong>{fmt(employee.finalSalary || 0)}</strong>
                                     </div>
                                 </div>
                                 <div className="att-staff-footer-actions">
@@ -9941,7 +9979,7 @@ const openConfigModal = () => {
         }
 
         // Gộp phạt gốc + phạt thủ công, đánh dấu nguồn
-        const findFineWaiver = (fine: FineRecord) => fineWaivers.find(item =>
+        const findFineWaiver = (fine: FineRecord) => fineWaivers.filter(isActiveFineWaiver).find(item =>
             (fine.id && item?.fine?.id === fine.id)
             || (fine.attendanceLogId && item?.fine?.attendanceLogId === fine.attendanceLogId)
             || getFineContentKey(item?.fine) === getFineContentKey(fine)
@@ -10041,7 +10079,7 @@ const openConfigModal = () => {
                 .map((f, i) => systemFineRow(f, `stock-check-${i}`))
                 .filter(Boolean),
             ...fineWaivers
-                .filter(waiver => inOverviewRange(finePeriodDate(waiver.fine))
+                .filter(waiver => isActiveFineWaiver(waiver) && inOverviewRange(finePeriodDate(waiver.fine))
                     && (waiver.fine?.id
                         ? !liveSystemFineIds.has(String(waiver.fine.id))
                         : !liveSystemFineContentKeys.has(getFineContentKey(waiver.fine)))
@@ -11800,14 +11838,14 @@ const openConfigModal = () => {
                     const lines = Array.isArray(row.bonusLines) ? row.bonusLines as DecidedBonusLine[] : [];
                     const items = Object.entries(decisions).filter(([, decision]) => isOpenHold(decision)).map(([key, decision]) => {
                         const line = lines.find(item => item.key === key);
-                        return { key, label: line?.label || decision.label || key, amount: Number(line?.amount ?? decision.amount ?? 0), deadline: String(decision.deadline || ''), reason: decision.reason };
+                        return { key, label: line?.label || decision.label || key, amount: Number(line?.amount ?? decision.amount ?? 0), decision, reason: decision.reason };
                     });
                     if (!items.length) return [];
-                    const deadline = items.map(item => item.deadline).filter(Boolean).sort()[0] || '';
-                    return [{ empId: Number(row.id), name: String(row.name || ''), items, deadline, total: items.reduce((sum, item) => sum + item.amount, 0) }];
+                    // The oldest hold sets the stage shown for the employee.
+                    const oldest = items.slice().sort((a, b) => String(a.decision.decidedAt || '').localeCompare(String(b.decision.decidedAt || '')))[0].decision;
+                    return [{ empId: Number(row.id), name: String(row.name || ''), items, oldest, total: items.reduce((sum, item) => sum + item.amount, 0) }];
                 });
                 if (!groups.length) return null;
-                const today = dayjs().startOf('day');
                 return (
                     <div className="att-hold-debts">
                         <div className="att-hold-debts__title">
@@ -11815,8 +11853,7 @@ const openConfigModal = () => {
                             <span>{fmt(groups.reduce((sum, group) => sum + group.total, 0))}</span>
                         </div>
                         {groups.map(group => {
-                            const daysLeft = group.deadline ? dayjs(group.deadline).startOf('day').diff(today, 'day') : null;
-                            const overdue = daysLeft !== null && daysLeft < 0;
+                            const overdue = holdPhase(group.oldest) !== 'full';
                             const picks = group.items.map(item => ({ key: item.key, label: item.label, amount: item.amount }));
                             return (
                                 <div key={group.empId} className="att-hold-debts__row">
@@ -11825,7 +11862,7 @@ const openConfigModal = () => {
                                         <span className="att-hold-debts__amount">{fmt(group.total)} <small>({group.items.length} khoản)</small></span>
                                     </Tooltip>
                                     <span className={`att-hold-debts__due${overdue ? ' is-overdue' : ''}`}>
-                                        {daysLeft === null ? 'Chưa đặt hạn' : overdue ? `Quá hạn ${-daysLeft} ngày · tự trừ sau ${dayjs(group.deadline).add(HOLD_AUTO_DEDUCT_GRACE_DAYS, 'day').format('DD/MM')}` : daysLeft === 0 ? 'Hạn hôm nay' : `Hạn ${dayjs(group.deadline).format('DD/MM')} · còn ${daysLeft} ngày`}
+                                        {holdDueText(group.oldest) || 'Chưa có ngày tạm giữ'}
                                     </span>
                                     <span className="att-hold-debts__actions">
                                         <Button size="small" type="link" onClick={() => confirmBonusResolution(group.empId, picks, 'release', periodKey, isCurrentPeriodLocked)}>Trả lại</Button>
@@ -12037,15 +12074,14 @@ const openConfigModal = () => {
                         const decision = line?.decision;
                         if (!line || !decision) return null;
                         const settledOn = decision.resolvedAt ? ` ${dayjs(decision.resolvedAt).format('DD/MM')}` : '';
+                        const share = releasedShare(decision) < 1 ? ` ${Math.round(releasedShare(decision) * 100)}%` : '';
                         const tag = decision.resolution === 'released'
-                            ? { color: 'green', text: decision.settledAfterLock ? `Đã trả lại riêng${settledOn}` : 'Đã trả lại' }
+                            ? { color: share ? 'gold' : 'green', text: decision.settledAfterLock ? `Đã trả lại riêng${share}${settledOn}` : `Đã trả lại${share}` }
                             : line.autoDeducted || (line.status === 'deduct' && line.expired && decision.action === 'hold' && !decision.resolution)
-                                ? { color: 'red', text: 'Tự trừ · quá hạn 5 ngày' }
+                                ? { color: 'red', text: `Tự trừ · quá ${HOLD_HALF_DAYS} ngày` }
                             : decision.resolution === 'deducted' || line.status === 'deduct'
                                 ? { color: 'red', text: decision.action === 'hold' ? `Đã trừ${settledOn}` : 'Đã trừ' }
-                                : line.expired
-                                    ? { color: 'red', text: `Quá hạn · tự trừ sau ${holdAutoDeductAt(decision)?.format('DD/MM') || ''}` }
-                                    : { color: 'orange', text: `Tạm giữ · hạn ${dayjs(decision.deadline).format('DD/MM')}` };
+                                : { color: line.expired ? 'red' : 'orange', text: holdDueText(decision) };
                         return (
                             <div className="ps-bonus-decision">
                                 <Tooltip title={describeBonusDecision(line)}><Tag color={tag.color} style={{ marginInlineEnd: 0 }}>{tag.text}</Tag></Tooltip>

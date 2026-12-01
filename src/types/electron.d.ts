@@ -226,6 +226,7 @@ export interface AttendanceRewardSummary {
     upgradedAt?: string | null;
     used: boolean;
     usedAt?: string | null;
+    revoked?: boolean;
     available: boolean;
     streakDays: number;
     lateMaxMinutes: number;
@@ -1517,6 +1518,11 @@ export interface ElectronAPI {
     confirmPayslip: (data: { periodKey: string; finalSalary: number }) => Promise<{
       success: boolean;
       data?: { key: string; confirmation: PayslipConfirmation; payslipConfirmations: Record<string, PayslipConfirmation>; unchanged?: boolean };
+      error?: string;
+    }>;
+    getPayslipReconfirmNotices?: () => Promise<{
+      success: boolean;
+      data?: Array<{ periodKey: string; confirmedSalary: number; finalSalary: number; confirmedAt: string | null }>;
       error?: string;
     }>;
     updateBonusDecision: (data: {

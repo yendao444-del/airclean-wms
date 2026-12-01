@@ -8,17 +8,37 @@ const { updateAttendanceBranches } = require('./attendance-branch-store.cjs');
 const LINE_KEY = /^(packing|sales|bonus:[A-Za-z0-9_.:-]{1,160})$/;
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 const MAX_LINES = 100;
-// Keep in step with HOLD_AUTO_DEDUCT_GRACE_DAYS in src/lib/payrollBonusDecisions.ts.
-const HOLD_AUTO_DEDUCT_GRACE_DAYS = 5;
+// Counted from the day of the hold (Vietnam calendar): released within 10
+// days -> full amount; day 11 to 20 -> 50%; after 20 days the hold is
+// deducted automatically and can no longer be released. Keep in step with
+// HOLD_FULL_DAYS / HOLD_HALF_DAYS in src/lib/payrollBonusDecisions.ts.
+const HOLD_FULL_DAYS = 10;
+const HOLD_HALF_DAYS = 20;
+const HOLD_HALF_RATIO = 0.5;
+const DAY_MS = 86400000;
 
-// An unresolved hold more than 5 days past its deadline is deducted
-// automatically; it can no longer be released (Trả lại).
-function isAutoDeducted(decision, nowMs) {
-  if (!decision || decision.action !== 'hold' || decision.resolution || !DAY.test(String(decision.deadline || ''))) return false;
-  const endOfDeadline = new Date(`${decision.deadline}T23:59:59.999`);
-  endOfDeadline.setDate(endOfDeadline.getDate() + HOLD_AUTO_DEDUCT_GRACE_DAYS);
-  return nowMs > endOfDeadline.getTime();
+const vietnamDay = value => {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? '' : date.toLocaleDateString('sv-SE', { timeZone: 'Asia/Bangkok' });
+};
+// End (23:59:59.999 Vietnam time) of the day `days` after the hold day.
+function holdDayEnd(decision, days) {
+  // Legacy holds without decidedAt fall back to their deadline day.
+  const start = vietnamDay(decision?.decidedAt || '') || (DAY.test(String(decision?.deadline || '')) ? decision.deadline : '');
+  if (!start) return null;
+  return Date.parse(`${start}T23:59:59.999+07:00`) + days * DAY_MS;
 }
+function holdReleaseRatio(decision, nowMs) {
+  const fullUntil = holdDayEnd(decision, HOLD_FULL_DAYS);
+  const halfUntil = holdDayEnd(decision, HOLD_HALF_DAYS);
+  if (fullUntil == null || nowMs <= fullUntil) return 1;
+  return nowMs <= halfUntil ? HOLD_HALF_RATIO : 0;
+}
+function isAutoDeducted(decision, nowMs) {
+  if (!decision || decision.action !== 'hold' || decision.resolution) return false;
+  return holdReleaseRatio(decision, nowMs) === 0;
+}
+const fullAmountDeadline = nowDate => vietnamDay(nowDate.getTime() + HOLD_FULL_DAYS * DAY_MS);
 
 function normalizeRequest(payload = {}) {
   const empId = Number(payload.empId);
@@ -36,9 +56,8 @@ function normalizeRequest(payload = {}) {
   const reason = String(payload.reason || '').trim().slice(0, 300);
   const deadline = String(payload.deadline || '').trim();
   if ((op === 'hold' || op === 'deduct') && !reason) throw new Error('Cần nhập lý do.');
-  if (op === 'hold' && (!DAY.test(deadline) || Number.isNaN(Date.parse(`${deadline}T00:00:00Z`)))) {
-    throw new Error('Hạn hoàn thành không hợp lệ.');
-  }
+  // The hold deadline is no longer chosen by hand: it is set from the hold
+  // day (see HOLD_FULL_DAYS). A deadline sent by an older client is ignored.
   // Optional amount/label of each line, stored on holds so open holds can be
   // listed (công nợ tạm giữ) without recomputing older payrolls.
   const lineInfo = {};
@@ -81,14 +100,16 @@ async function saveBonusDecision(client, payload, { actor, isMonthLocked, now: n
           throw new Error('Có khoản không còn ở trạng thái tạm giữ. Hãy mở lại phiếu lương để kiểm tra.');
         }
         if (request.op === 'release' && isAutoDeducted(previous, nowDate.getTime())) {
-          throw new Error(`Có khoản đã quá hạn hơn ${HOLD_AUTO_DEDUCT_GRACE_DAYS} ngày và đã tự trừ, không thể trả lại.`);
+          throw new Error(`Có khoản đã tạm giữ quá ${HOLD_HALF_DAYS} ngày và đã tự trừ, không thể trả lại.`);
         }
+        const ratio = request.op === 'release' ? holdReleaseRatio(previous, nowDate.getTime()) : 0;
         decisions[lineKey] = { ...previous, resolution: request.op === 'release' ? 'released' : 'deducted',
-          resolvedAt: now, resolvedBy: actor.username, ...(locked ? { settledAfterLock: true } : {}) };
+          resolvedAt: now, resolvedBy: actor.username, ...(locked ? { settledAfterLock: true } : {}),
+          ...(request.op === 'release' ? { releasedRatio: ratio } : {}) };
       } else {
         decisions[lineKey] = {
           action: request.op, reason: request.reason,
-          ...(request.op === 'hold' ? { deadline: request.deadline, ...(request.lineInfo[lineKey] || {}) } : {}),
+          ...(request.op === 'hold' ? { deadline: fullAmountDeadline(nowDate), ...(request.lineInfo[lineKey] || {}) } : {}),
           decidedAt: now, decidedBy: actor.username,
         };
       }
@@ -102,4 +123,4 @@ async function saveBonusDecision(client, payload, { actor, isMonthLocked, now: n
   });
 }
 
-module.exports = { saveBonusDecision, normalizeBonusDecisionRequest: normalizeRequest };
+module.exports = { saveBonusDecision, normalizeBonusDecisionRequest: normalizeRequest, holdReleaseRatio, HOLD_FULL_DAYS, HOLD_HALF_DAYS };
