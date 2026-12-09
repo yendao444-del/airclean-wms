@@ -6,7 +6,7 @@ import {
     WarningOutlined, CloseCircleOutlined, InfoCircleOutlined, DeleteOutlined,
     EnterOutlined, EyeOutlined, FolderOpenOutlined,
 } from '@ant-design/icons';
-import { readMarketplaceWorkbook } from '../lib/shopeeWorkbook';
+import { readMarketplaceWorkbookWithHistory } from '../lib/shopeeWorkbook';
 import './OrderPicking.css';
 
 const { Text } = Typography;
@@ -593,7 +593,7 @@ export default function OrderPickingPage() {
                 const isCSV = file.name.toLowerCase().endsWith('.csv');
                 const XLSX = await import('xlsx');
                 const workbook = XLSX.read(data, { type: isCSV ? 'string' : 'binary' });
-                const workbookData = readMarketplaceWorkbook(workbook, XLSX);
+                const workbookData = await readMarketplaceWorkbookWithHistory(workbook, XLSX);
                 let rows: any[][];
                 if (workbookData.shopeeSkuHeader) {
                     // Shopee "All": gộp trang orders và Advance Fulfilment thành một bảng.

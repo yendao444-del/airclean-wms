@@ -1,4 +1,8 @@
 const LEDGER_KEY = "handlingUnitShiftChecksV1";
+// Settled old days move here so every stock movement does not re-read and
+// re-write the whole history. Only history views read this key.
+const ARCHIVE_KEY = "handlingUnitShiftChecksArchiveV1";
+const ARCHIVE_AFTER_DAYS = 30;
 const SCOPE_KEY = "handlingUnitShiftScopeV1";
 const THRESHOLD_KEY = "handlingUnitShiftThresholdsV1";
 const DEFAULT_MIN_THRESHOLD = 10;
@@ -265,6 +269,45 @@ async function recordShiftEvents(tx, entries) {
   applyEvents(ledger, entries, { requiredShiftsForAt: timestamp => requiredShiftsAt(scope, timestamp) });
   const value = JSON.stringify(ledger);
   await tx.appConfig.upsert({ where: { key: LEDGER_KEY }, create: { key: LEDGER_KEY, value }, update: { value } });
+}
+// Moves units of days older than ARCHIVE_AFTER_DAYS into the archive ledger.
+// Units still flagged pendingCheck/requiresPhysicalCheck stay, because
+// mandatoryCodes/observeActiveUnits read those flags across all days. Fines
+// for archived days already exist: reconcile only ever adds fines, and
+// finedDays is derived from attendance data, not from ledger days.
+function splitArchivableDays(ledger, now) {
+  const cutoff = dayKey(new Date(new Date(now).getTime() - ARCHIVE_AFTER_DAYS * 86400000));
+  const archived = {};
+  if (!cutoff) return archived;
+  for (const [date, day] of Object.entries(ledger.days)) {
+    if (date >= cutoff) continue;
+    const moved = {};
+    for (const [code, unit] of Object.entries(day.units)) {
+      if (unit?.pendingCheck || unit?.requiresPhysicalCheck) continue;
+      moved[code] = unit;
+      delete day.units[code];
+    }
+    if (!Object.keys(moved).length) continue;
+    archived[date] = { ...day, units: moved };
+    if (!Object.keys(day.units).length) delete ledger.days[date];
+  }
+  return archived;
+}
+async function archiveOldDays(tx, ledger, now) {
+  const archived = splitArchivableDays(ledger, now);
+  if (!Object.keys(archived).length) return 0;
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${ARCHIVE_KEY}))`;
+  const row = await tx.appConfig.findUnique({ where: { key: ARCHIVE_KEY } });
+  let archive;
+  try { archive = JSON.parse(row?.value || '{"days":{}}'); } catch { throw new Error("Sổ lưu kiểm cuối ca không hợp lệ; cần quản trị viên kiểm tra."); }
+  if (!isRecord(archive) || !isRecord(archive.days)) throw new Error("Sổ lưu kiểm cuối ca không hợp lệ; cần quản trị viên kiểm tra.");
+  for (const [date, day] of Object.entries(archived)) {
+    const existing = archive.days[date];
+    archive.days[date] = existing ? { ...existing, ...day, units: { ...existing.units, ...day.units } } : day;
+  }
+  const value = JSON.stringify(archive);
+  await tx.appConfig.upsert({ where: { key: ARCHIVE_KEY }, create: { key: ARCHIVE_KEY, value }, update: { value } });
+  return Object.keys(archived).length;
 }
 function lastCountAt(ledger, code) {
   return Math.max(0, ...Object.values(ledger.days).flatMap(day =>
@@ -753,7 +796,10 @@ async function reconcileShiftFines(prisma, { now = new Date() } = {}) {
       const finedDays = [...new Set([...existing, ...created]
         .filter(fine => isHandlingUnitShiftFine(fine) && !deletedIds.has(String(fine.id)) && fine.attendanceDate)
         .map(fine => String(fine.attendanceDate)))].sort();
-      if (JSON.stringify(ledger.finedDays || []) !== JSON.stringify(finedDays)) {
+      // Fines for every day are written above, so settled old days can leave
+      // the hot ledger in the same transaction.
+      const archivedDays = await archiveOldDays(tx, ledger, now);
+      if (archivedDays || JSON.stringify(ledger.finedDays || []) !== JSON.stringify(finedDays)) {
         ledger.finedDays = finedDays;
         const nextValue = JSON.stringify(ledger);
         await tx.appConfig.upsert({ where: { key: LEDGER_KEY }, create: { key: LEDGER_KEY, value: nextValue }, update: { value: nextValue } });
@@ -767,4 +813,4 @@ async function reconcileShiftFines(prisma, { now = new Date() } = {}) {
     throw error;
   }
 }
-module.exports = { ASSIGNMENT_RULE_START, closeShiftAfterFullCount, SHIFT_OPEN_TIMES, shiftCheckOpensAt, isShiftCheckOpen, LEDGER_KEY, SCOPE_KEY, THRESHOLD_KEY, canEditShiftScope, SHIFT_SCOPE_EDITORS, readShiftThresholds, saveShiftThreshold, saveShiftMinThreshold, thresholdFilter, readShiftScope, saveShiftScope, scopeAt, requiredShiftsAt, configuredShiftsAt, scopeFilter, EFFECTIVE_DATE, FINE_AMOUNT, LEGACY_FINE_AMOUNT, fineAmountAt, SHIFTS, SHIFT_MODES, assigneeFor, deadlineFor, shiftForTimestamp, currentShift, dayKey, applyEvents, policySnapshot, recordShiftEvents, readShiftPolicy, buildFines, reconcileShiftFines, isHandlingUnitShiftFine };
+module.exports = { ARCHIVE_KEY, ARCHIVE_AFTER_DAYS, splitArchivableDays, ASSIGNMENT_RULE_START, closeShiftAfterFullCount, SHIFT_OPEN_TIMES, shiftCheckOpensAt, isShiftCheckOpen, LEDGER_KEY, SCOPE_KEY, THRESHOLD_KEY, canEditShiftScope, SHIFT_SCOPE_EDITORS, readShiftThresholds, saveShiftThreshold, saveShiftMinThreshold, thresholdFilter, readShiftScope, saveShiftScope, scopeAt, requiredShiftsAt, configuredShiftsAt, scopeFilter, EFFECTIVE_DATE, FINE_AMOUNT, LEGACY_FINE_AMOUNT, fineAmountAt, SHIFTS, SHIFT_MODES, assigneeFor, deadlineFor, shiftForTimestamp, currentShift, dayKey, applyEvents, policySnapshot, recordShiftEvents, readShiftPolicy, buildFines, reconcileShiftFines, isHandlingUnitShiftFine };

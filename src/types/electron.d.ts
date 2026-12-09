@@ -1218,6 +1218,11 @@ export interface ElectronAPI {
       data?: { ecommerceExports: number; orders: number };
       error?: string;
     }>;
+    lookupSkusByProductNames: (productNames: string[]) => Promise<{
+      success: boolean;
+      data?: Record<string, string>;
+      error?: string;
+    }>;
     importSnapshot: (payload: {
       platform: "Shopee" | "TikTok";
       fileNames: string[];
@@ -1238,6 +1243,7 @@ export interface ElectronAPI {
         skippedUntracked?: number;
         shippingConfirmed?: number;
         mismatch: number;
+        reconcileSkippedReason?: string | null;
       };
       error?: string;
     }>;

@@ -33,6 +33,18 @@ function readCheckHistory(records, sku, ledger = { days: {} }) {
   return result.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
 }
 
+// Old settled days live in a separate archive key; history views merge them back.
+async function withArchivedDays(db, ledger) {
+  const row = await db.appConfig.findUnique({ where: { key: 'handlingUnitShiftChecksArchiveV1' }, select: { value: true } });
+  let archive;
+  try { archive = JSON.parse(row?.value || '{"days":{}}'); } catch { archive = { days: {} }; }
+  const days = { ...(archive?.days || {}) };
+  for (const [date, day] of Object.entries(ledger?.days || {})) {
+    days[date] = days[date] ? { ...days[date], ...day, units: { ...days[date].units, ...day.units } } : day;
+  }
+  return { ...ledger, days };
+}
+
 async function loadCheckHistory(db, sku) {
   const [records, ledgerRow] = await Promise.all([
     db.appConfig.findMany({ where: { key: { startsWith: PREFIX }, value: { contains: JSON.stringify(sku) } },
@@ -41,6 +53,7 @@ async function loadCheckHistory(db, sku) {
   ]);
   let ledger;
   try { ledger = JSON.parse(ledgerRow?.value || '{"days":{}}'); } catch { throw new Error('Sổ kiểm cuối ca không hợp lệ.'); }
+  ledger = await withArchivedDays(db, ledger);
   return readCheckHistory(records, sku, ledger);
 }
 // Every finalized shift check of all SKUs (one record per "Hoàn tất kiểm").
@@ -51,6 +64,7 @@ async function loadAllCheckHistory(db, take = 5000) {
   ]);
   let ledger;
   try { ledger = JSON.parse(ledgerRow?.value || '{"days":{}}'); } catch { ledger = { days: {} }; }
+  ledger = await withArchivedDays(db, ledger);
   return readCheckHistory(records, null, ledger);
 }
 module.exports = { PREFIX, isCheck, readCheckHistory, loadCheckHistory, loadAllCheckHistory };

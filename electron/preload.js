@@ -380,6 +380,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
         checkExistingKeys: (data) => ipcRenderer.invoke('ecommerceExports:checkExistingKeys', data),
         syncOrderPlacedAt: (records) => ipcRenderer.invoke('ecommerceExports:syncOrderPlacedAt', records),
         importSnapshot: (payload) => ipcRenderer.invoke('ecommerceExports:importSnapshot', payload),
+        lookupSkusByProductNames: (productNames) => ipcRenderer.invoke('ecommerceExports:lookupSkusByProductNames', productNames),
         getPackersByOrderNumbers: (orderNumbers) => ipcRenderer.invoke('ecommerceExports:getPackersByOrderNumbers', orderNumbers),
         bulkCreate: (records) => ipcRenderer.invoke('ecommerceExports:bulkCreate', records),
         bulkCancel: (ids) => ipcRenderer.invoke('ecommerceExports:bulkCancel', ids),

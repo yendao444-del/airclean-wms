@@ -355,6 +355,7 @@ const {
   detectMarketplaceSnapshotKind,
   isAuthoritativePendingSnapshot,
   isPickupEligibleStatus,
+  findNewerImportedSnapshot,
 } = require("./ecommerce-import-policy");
 const https = require("https");
 const http = require("http");
@@ -2205,6 +2206,7 @@ const DATA_SAFETY_MUTABLE_CONFIG_KEYS = new Set([
   "shopee_fees_v3",
   "tiktok_fees_v3",
   "pnlConfig",
+  "tiktokShopCount",
 ]);
 
 function getDataSafetyBlockedOperation(channel, args) {
@@ -15194,7 +15196,7 @@ ipcMain.handle("purchases:delete", async (event, id) => {
           where: { id: purchaseId },
           data: { status: "cancelled" },
         });
-      }),
+      }, { timeout: 30000, maxWait: 10000 }),
     );
 
     console.log(`✅ Successfully cancelled purchase order #${id}`);
@@ -25606,12 +25608,25 @@ async function ensureMarketplaceOrderInTx(
 }
 
 // --- Core logic tach rieng de dung lai khi sync queue ---
+// Every stock movement waits on one global stock lock. When several pickups
+// queue up, a transaction can expire while waiting; nothing was saved, so the
+// user only needs to retry. Translate Prisma's technical text.
+const ECOMMERCE_PICKUP_TX_OPTIONS = { timeout: 45000, maxWait: 10000 };
+function stockBusyErrorMessage(error) {
+  const text = String(error?.message || "");
+  const code = String(error?.code || error?.meta?.code || "");
+  if (code === "P2028" || /expired transaction|Transaction already closed|Unable to start a transaction in the given time|Transaction API error/i.test(text)) {
+    return "Kho đang bận xử lý đơn khác nên thao tác chưa được lưu (chưa trừ kho). Vui lòng thử lại sau vài giây.";
+  }
+  return text;
+}
+
 async function execEcommerceExportUpdate(id, data, options = {}) {
   if (!prisma) throw new Error("Prisma not available");
   const result = await withStockLock(() =>
     prisma.$transaction(
       (tx) => applyEcommerceExportUpdateInTx(tx, id, data, options),
-      { timeout: 30000, maxWait: 10000 },
+      ECOMMERCE_PICKUP_TX_OPTIONS,
     ),
   );
   return result;
@@ -25919,7 +25934,7 @@ async function completeEcommercePickupGroup(trackingCode, pickedBy) {
         }
         return { trackingNumber: code, total: members.length, completed, alreadyCompleted };
       },
-      { timeout: 30000, maxWait: 10000 },
+      ECOMMERCE_PICKUP_TX_OPTIONS,
     ),
   );
 }
@@ -25975,7 +25990,7 @@ ipcMain.handle("ecommerceExports:completePickupGroup", async (_event, trackingCo
     };
   } catch (error) {
     console.error("Complete ecommerce pickup group error:", error);
-    return { success: false, error: error.message };
+    return { success: false, error: stockBusyErrorMessage(error) };
   }
 });
 
@@ -26131,7 +26146,7 @@ ipcMain.handle("ecommerceExports:completePickup", async (event, id, data = {}) =
     };
   } catch (error) {
     console.error("Complete ecommerce pickup error:", error);
-    return { success: false, error: error.message };
+    return { success: false, error: stockBusyErrorMessage(error) };
   }
 });
 
@@ -26198,7 +26213,7 @@ ipcMain.handle("ecommerceExports:resolveMismatch", async (event, id, data = {}) 
     return { success: true, skipped: !!result.skipped, reason: result.reason, data: result.data };
   } catch (error) {
     console.error("Resolve ecommerce mismatch error:", error);
-    return { success: false, error: error.message };
+    return { success: false, error: stockBusyErrorMessage(error) };
   }
 });
 ipcMain.handle("ecommerceExports:delete", async (event, id) => {
@@ -26359,6 +26374,35 @@ ipcMain.handle("ecommerceExports:deleteCancelled", async () => {
   }
 });
 
+// Read-only: SKU that a marketplace product name has always been imported with.
+// Used for Shopee advance-fulfilment bookings of products without variations,
+// whose report leaves the SKU column empty. Names seen with more than one SKU
+// are not returned, so the importer never guesses between products.
+ipcMain.handle("ecommerceExports:lookupSkusByProductNames", async (event, productNames = []) => {
+  try {
+    requireRole("admin", "manager");
+    if (!prisma) throw new Error("Prisma not available");
+    const names = [...new Set((Array.isArray(productNames) ? productNames : [])
+      .map((name) => String(name || "").trim())
+      .filter(Boolean))].slice(0, 200);
+    if (names.length === 0) return { success: true, data: {} };
+    const rows = await prisma.$queryRaw`
+      SELECT item->>'productName' AS name, MIN(item->>'variantSku') AS sku
+      FROM "EcommerceExport" e, json_array_elements(e.items::json) item
+      WHERE e."customerName" = 'Shopee'
+        AND item->>'productName' = ANY(${names})
+        AND COALESCE(TRIM(item->>'variantSku'), '') <> ''
+      GROUP BY item->>'productName'
+      HAVING COUNT(DISTINCT item->>'variantSku') = 1`;
+    const data = {};
+    for (const row of rows) data[row.name] = row.sku;
+    return { success: true, data };
+  } catch (error) {
+    console.error("ecommerceExports:lookupSkusByProductNames error:", error);
+    return { success: false, error: error.message, data: {} };
+  }
+});
+
 ipcMain.handle("ecommerceExports:importSnapshot", async (event, payload = {}) => {
   try {
     requireRole("admin", "manager");
@@ -26424,7 +26468,25 @@ ipcMain.handle("ecommerceExports:importSnapshot", async (event, payload = {}) =>
         "Không xác định được loại báo cáo. Hãy xuất đúng báo cáo Chờ lấy hàng hoặc Đang giao.",
       );
     }
+    // TikTok has several shops, each exported to its own file. An import with
+    // fewer files than the configured shop count is not the full pending list,
+    // so absent orders (from the other shops) must not be flagged.
+    let reconcileSkippedReason = null;
+    if (platform.key === "tiktok" && payload.reconcileMissing === true) {
+      const shopCountConfig = await prisma.appConfig.findUnique({ where: { key: "tiktokShopCount" } });
+      let shopCount = 1;
+      try {
+        shopCount = Math.max(1, Math.floor(Number(JSON.parse(shopCountConfig?.value || "1")) || 1));
+      } catch {
+        shopCount = 1;
+      }
+      const distinctFiles = new Set(fileNames.map((name) => name.trim().toLowerCase())).size;
+      if (distinctFiles < shopCount) {
+        reconcileSkippedReason = `Chỉ có ${distinctFiles}/${shopCount} file shop TikTok nên không đối soát đơn vắng mặt. Hãy nhập thư mục có đủ file của tất cả shop.`;
+      }
+    }
     const reconcileMissing = payload.reconcileMissing === true
+      && !reconcileSkippedReason
       && isAuthoritativePendingSnapshot(platform.key, fileNames, snapshotKind);
     // Orders present in the file but skipped by the importer (e.g. missing SKU)
     // are still on the marketplace, so absence from records must not flag them.
@@ -26438,6 +26500,32 @@ ipcMain.handle("ecommerceExports:importSnapshot", async (event, payload = {}) =>
     const runSnapshotImport = () => getPrismaDirectTx().$transaction(
       async (tx) => {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`ecommerce-snapshot:${platform.key}`}))`;
+        // An older export imported after a newer one (e.g. from another machine)
+        // would revive or flag orders using stale data: reject it.
+        if (snapshotKind === "pending") {
+          const previousBatches = await tx.ecommerceImportBatch.findMany({
+            where: { platform: platform.label },
+            orderBy: { id: "desc" },
+            take: 30,
+            select: { fileNames: true },
+          });
+          const newerImport = findNewerImportedSnapshot(
+            fileNames,
+            previousBatches.map((previous) => {
+              try {
+                const parsed = JSON.parse(previous.fileNames || "[]");
+                return Array.isArray(parsed) ? parsed : [];
+              } catch {
+                return [];
+              }
+            }),
+          );
+          if (newerImport) {
+            throw new Error(
+              `File ${platform.label} xuất lúc ${newerImport.current.label} cũ hơn file đã nhập trước đó (xuất lúc ${newerImport.newest.label}). Hãy xuất file mới của tất cả shop rồi nhập lại.`,
+            );
+          }
+        }
         const batch = await tx.ecommerceImportBatch.create({
           data: {
             platform: platform.label,
@@ -26713,6 +26801,7 @@ ipcMain.handle("ecommerceExports:importSnapshot", async (event, payload = {}) =>
           skippedUntracked,
           mismatch: missing.count,
           shippingConfirmed,
+          reconcileSkippedReason,
           stockChangedSkus: Array.from(stockChangedSkus),
         };
       },
@@ -31202,6 +31291,7 @@ const CONFIG_ACCESS = Object.freeze({
   shopee_fees_v3: { read: ["admin", "manager"], write: ["admin", "manager"] },
   tiktok_fees_v3: { read: ["admin", "manager"], write: ["admin", "manager"] },
   pnlConfig: { read: ["admin", "manager"], write: ["admin", "manager"] },
+  tiktokShopCount: { read: ["admin", "manager"], write: ["admin", "manager"] },
 });
 
 function requireConfigAccess(key, operation) {

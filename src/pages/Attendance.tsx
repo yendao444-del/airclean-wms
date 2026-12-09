@@ -7706,8 +7706,8 @@ const openConfigModal = () => {
                 amount: values.amount,
                 date: values.date ? values.date.toISOString() : new Date().toISOString(),
             };
-            const duplicateFine = extraFines.find(fine => {
-                if (editingFine?.isManual && editingFine.fine.id && fine.id === editingFine.fine.id) return false;
+            const duplicateFine = editingFine && extraFines.find(fine => {
+                if (editingFine.isManual && editingFine.fine.id && fine.id === editingFine.fine.id) return false;
                 return getManualFineFingerprint(fine) === getManualFineFingerprint(nextFine);
             });
             if (duplicateFine) {
@@ -7784,21 +7784,70 @@ const openConfigModal = () => {
                     message.error('Ứng dụng chưa hỗ trợ thêm khoản phạt. Vui lòng cập nhật phiên bản.');
                     return;
                 }
-                const result = await createFine({
-                    fine: nextFine,
-                    audit: {
-                        note: 'Thêm phạt: ' + (employees.find(e => e.id === values.empId)?.name || '') + ' — ' + fmt(values.amount) + ' — "' + values.detail + '"',
-                    },
-                });
-                if (!result?.success || !result.data) {
-                    message.error(result?.error || 'Chưa lưu được khoản phạt vào DB. Vui lòng thử lại.');
+                // Chọn nhiều nhân viên: mỗi người một khoản phạt riêng, gửi lần lượt
+                // để không tranh khóa dòng dữ liệu chấm công.
+                const empIds: number[] = Array.from(new Set<number>(
+                    (Array.isArray(values.empId) ? values.empId : [values.empId])
+                        .map((id: any) => Number(id))
+                        .filter((id: number) => Number.isInteger(id) && id > 0)
+                ));
+                if (empIds.length === 0) {
+                    message.error('Vui lòng chọn nhân viên');
                     return;
                 }
+                const batchStamp = Date.now();
+                let knownFines: FineRecord[] = extraFines;
+                let latestData: any = null;
+                const succeededIds: number[] = [];
+                const failed: { empId: number; name: string; reason: string }[] = [];
+                for (let i = 0; i < empIds.length; i += 1) {
+                    const empId = empIds[i];
+                    const empName = employees.find(e => e.id === empId)?.name || `#${empId}`;
+                    const fineForEmp: FineRecord = { ...nextFine, id: `fine-manual-${batchStamp}-${i}`, empId };
+                    if (knownFines.some(fine => getManualFineFingerprint(fine) === getManualFineFingerprint(fineForEmp))) {
+                        failed.push({ empId, name: empName, reason: 'khoản phạt đã tồn tại' });
+                        continue;
+                    }
+                    let result: any;
+                    try {
+                        result = await createFine({
+                            fine: fineForEmp,
+                            audit: {
+                                note: 'Thêm phạt: ' + empName + ' — ' + fmt(values.amount) + ' — "' + values.detail + '"',
+                            },
+                        });
+                    } catch (createError: any) {
+                        failed.push({ empId, name: empName, reason: createError?.message || 'lỗi không xác định' });
+                        continue;
+                    }
+                    if (!result?.success || !result.data) {
+                        failed.push({ empId, name: empName, reason: result?.error || 'chưa lưu được vào DB' });
+                        continue;
+                    }
+                    latestData = result.data;
+                    knownFines = (result.data.extraFines || []) as FineRecord[];
+                    succeededIds.push(empId);
+                }
 
-                setExtraFines((result.data.extraFines || []).map((item: FineRecord, index: number) => ensureFineId(item, index)));
-                setFineOverrides(result.data.fineOverrides || {});
-                setFineAuditLog(result.data.fineAuditLog || []);
-                message.success(`Đã thêm phạt ${fmt(values.amount)} cho ${employees.find(e => e.id === values.empId)?.name} (Đã lưu lịch sử)`);
+                if (latestData) {
+                    setExtraFines((latestData.extraFines || []).map((item: FineRecord, index: number) => ensureFineId(item, index)));
+                    setFineOverrides(latestData.fineOverrides || {});
+                    setFineAuditLog(latestData.fineAuditLog || []);
+                }
+
+                const succeededNames = succeededIds.map(id => employees.find(e => e.id === id)?.name || `#${id}`);
+                if (failed.length > 0) {
+                    const failedText = failed.map(f => `${f.name} (${f.reason})`).join('; ');
+                    if (succeededIds.length > 0) {
+                        message.warning(`Đã phạt ${succeededIds.length}/${empIds.length} người. Chưa phạt được: ${failedText}`, 8);
+                    } else {
+                        message.error(`Chưa phạt được: ${failedText}`, 8);
+                    }
+                    // Giữ form mở, chỉ còn lại những người chưa phạt được để thử lại không bị trùng.
+                    fineForm.setFieldsValue({ empId: failed.map(f => f.empId) });
+                    return;
+                }
+                message.success(`Đã thêm phạt ${fmt(values.amount)} cho ${succeededNames.join(', ')} (Đã lưu lịch sử)`);
             }
 
             setFineModalOpen(false);
@@ -13322,10 +13371,17 @@ const openConfigModal = () => {
                         />
                     </Form.Item>
                     <Form.Item name="empId" label="Nhân viên bị phạt" rules={[{ required: true, message: 'Vui lòng chọn nhân viên' }]}>
-                        <Select placeholder="Chọn nhân viên" size="large">
+                        <Select
+                            placeholder={editingFine ? 'Chọn nhân viên' : 'Chọn một hoặc nhiều nhân viên'}
+                            size="large"
+                            mode={editingFine ? undefined : 'multiple'}
+                            allowClear={!editingFine}
+                            showSearch
+                            optionFilterProp="children"
+                        >
                             {activeEmployeesForNewRecords.map(emp => (
                                 <Select.Option key={emp.id} value={emp.id}>
-                                    {emp.name} ({emp.type === 'Official' ? 'Chính thức' : 'Thời vụ'})
+                                    {`${emp.name} (${emp.type === 'Official' ? 'Chính thức' : 'Thời vụ'})`}
                                 </Select.Option>
                             ))}
                         </Select>

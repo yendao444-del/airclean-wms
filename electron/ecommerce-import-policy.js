@@ -78,6 +78,51 @@ function isAuthoritativePendingSnapshot(platform, fileNames, reportedKind) {
   return detectMarketplaceSnapshotKind(platform, fileNames, reportedKind) === "pending";
 }
 
+// TikTok names exports with their local export time, e.g.
+// "Chờ vận chuyển đơn hàng-2026-12-09-17_20.xlsx". The text before the time
+// identifies the report type, so only reports of the same type are compared.
+function parseSnapshotFileExportTime(fileName) {
+  const name = String(fileName || "");
+  const match = name.match(/^(.*?)[-_\s]*(\d{4})-(\d{2})-(\d{2})-(\d{2})_(\d{2})/);
+  if (!match) return null;
+  const [, rawPrefix, year, month, day, hour, minute] = match;
+  const time = Date.UTC(+year, +month - 1, +day, +hour, +minute);
+  if (Number.isNaN(time)) return null;
+  return {
+    prefix: normalizeMarketplaceText(rawPrefix.replace(/[-_\s]+$/, "")),
+    time,
+    label: `${hour}:${minute} ${day}/${month}/${year}`,
+  };
+}
+
+function getLatestSnapshotExport(fileNames) {
+  let latest = null;
+  for (const name of Array.isArray(fileNames) ? fileNames : []) {
+    const parsed = parseSnapshotFileExportTime(name);
+    if (parsed && (!latest || parsed.time > latest.time)) latest = parsed;
+  }
+  return latest;
+}
+
+/**
+ * Returns the newer, already imported export when the current files are older
+ * than it. Re-importing the same export time is allowed.
+ */
+function findNewerImportedSnapshot(currentFileNames, previousBatchFileNames) {
+  const current = getLatestSnapshotExport(currentFileNames);
+  if (!current) return null;
+  let newest = null;
+  for (const fileNames of Array.isArray(previousBatchFileNames) ? previousBatchFileNames : []) {
+    for (const name of Array.isArray(fileNames) ? fileNames : []) {
+      const parsed = parseSnapshotFileExportTime(name);
+      if (!parsed || parsed.prefix !== current.prefix) continue;
+      if (!newest || parsed.time > newest.time) newest = parsed;
+    }
+  }
+  if (!newest || current.time >= newest.time) return null;
+  return { current, newest };
+}
+
 function isPickupEligibleStatus(status) {
   return ["pending", "processing"].includes(
     String(status || "").trim().toLowerCase(),
@@ -90,4 +135,6 @@ module.exports = {
   hasTikTokBusinessRows,
   isAuthoritativePendingSnapshot,
   isPickupEligibleStatus,
+  parseSnapshotFileExportTime,
+  findNewerImportedSnapshot,
 };

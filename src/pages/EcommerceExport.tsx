@@ -25,7 +25,7 @@ import {
 import { EditOutlined, DeleteOutlined, SendOutlined, FormOutlined, FileExcelOutlined, ScanOutlined, MoreOutlined, DownloadOutlined, BarcodeOutlined, FolderOpenOutlined, SettingOutlined, SearchOutlined, UserOutlined, ClockCircleOutlined, ThunderboltOutlined, CheckCircleOutlined, CloseCircleOutlined, DownOutlined } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
-import { readMarketplaceWorkbook } from '../lib/shopeeWorkbook';
+import { readMarketplaceWorkbook, readMarketplaceWorkbookWithHistory } from '../lib/shopeeWorkbook';
 import './EcommerceExport.css';
 
 const { Title, Text } = Typography;
@@ -534,6 +534,8 @@ export default function EcommerceExportPage() {
 
     // ⚙️ State cho Settings Telegram
     const [settingsModalVisible, setSettingsModalVisible] = useState(false);
+    const [tiktokShopCount, setTiktokShopCount] = useState<number>(1);
+    const [savingShopCount, setSavingShopCount] = useState(false);
     const [telegramSettings, setTelegramSettings] = useState({
         chatId: '',
         apiToken: '',
@@ -573,6 +575,13 @@ export default function EcommerceExportPage() {
                 });
             } catch (error) {
                 console.error('Error loading settings:', error);
+            }
+            try {
+                const shopCountResult = await window.electronAPI.appConfig.get('tiktokShopCount');
+                const count = Math.floor(Number(shopCountResult?.data));
+                if (shopCountResult?.success && count >= 1) setTiktokShopCount(count);
+            } catch {
+                // Nhân viên không có quyền đọc cấu hình: giữ mặc định.
             }
         })();
 
@@ -1931,7 +1940,7 @@ Thời gian: ${currentTime}`;
                 const XLSX = await import('xlsx');
                 const workbook = XLSX.read(data, { type: isCSV ? 'string' : 'binary' });
                 // Shopee "All" có thêm trang Advance Fulfilment (Gói Sẵn Giao Nhanh).
-                const { worksheet, jsonData, shopeeSkuHeader: workbookSkuHeader, advanceFulfilmentOnly } = readMarketplaceWorkbook(workbook, XLSX);
+                const { worksheet, jsonData, shopeeSkuHeader: workbookSkuHeader, advanceFulfilmentOnly, advanceWithoutTrackingOrderIds } = await readMarketplaceWorkbookWithHistory(workbook, XLSX);
 
                 console.log('📊 Raw Excel data:', jsonData);
 
@@ -2186,7 +2195,8 @@ Thời gian: ${currentTime}`;
                             snapshotKind,
                             // File chỉ có đơn đóng gói sẵn không chứa đơn thường: không đối soát vắng mặt.
                             reconcileMissing: !advanceFulfilmentOnly && isAuthoritativePendingSnapshot(file.name, source, jsonData),
-                            excludedOrderNumbers: missingSkuOrders,
+                            // Gói sẵn chưa có vận đơn vẫn còn trên sàn: không coi là vắng mặt.
+                            excludedOrderNumbers: [...missingSkuOrders, ...advanceWithoutTrackingOrderIds],
                         }),
                             120000,
                             'Đồng bộ dữ liệu lên Supabase quá lâu. Vui lòng thử lại.',
@@ -2199,6 +2209,9 @@ Thời gian: ${currentTime}`;
                         shippingConfirmedCount = importResult.data?.shippingConfirmed || 0;
                         await loadEcommerceExports(true);
                         mismatchCount = importResult.data?.mismatch || 0;
+                        if (importResult.data?.reconcileSkippedReason) {
+                            message.warning({ content: importResult.data.reconcileSkippedReason, duration: 10 });
+                        }
                     } catch (dbError) {
                         console.error('Error importing online snapshot:', dbError);
                         message.error(dbError instanceof Error ? dbError.message : 'Lỗi lưu dữ liệu lên Supabase!');
@@ -2291,6 +2304,7 @@ Thời gian: ${currentTime}`;
             const reconcileMissingBySource = new Map<string, boolean>();
             const snapshotKindBySource = new Map<string, MarketplaceSnapshotKind>();
             const missingSkuOrdersBySource = new Map<string, string[]>();
+            const untrackedAdvanceBySource = new Map<string, string[]>();
             const orderIdsBySource = new Map<string, Set<string>>();
             const exportTimesBySource = new Map<string, Array<{ name: string; time: number }>>();
             const missingSkuParts: string[] = [];
@@ -2316,7 +2330,7 @@ Thời gian: ${currentTime}`;
                     } else {
                         workbook = XLSX.read(bytes, { type: 'array' });
                     }
-                    const { worksheet, jsonData, shopeeSkuHeader: workbookSkuHeader, advanceFulfilmentOnly } = readMarketplaceWorkbook(workbook, XLSX);
+                    const { worksheet, jsonData, shopeeSkuHeader: workbookSkuHeader, advanceFulfilmentOnly, advanceWithoutTrackingOrderIds } = await readMarketplaceWorkbookWithHistory(workbook, XLSX);
 
                     // Detect source
                     const firstRow: any = jsonData[0] || {};
@@ -2494,6 +2508,7 @@ Thời gian: ${currentTime}`;
                     }
                     fileOrderIds.forEach((orderId) => sourceOrderIds.add(orderId));
                     missingSkuOrdersBySource.set(fileSource, [...(missingSkuOrdersBySource.get(fileSource) || []), ...missingSkuOrders]);
+                    untrackedAdvanceBySource.set(fileSource, [...(untrackedAdvanceBySource.get(fileSource) || []), ...advanceWithoutTrackingOrderIds]);
                     // Cả file đều thiếu SKU thì báo lỗi, không coi là snapshot rỗng.
                     if (orderMap.size === 0) missingSkuOrders.forEach((orderId) => invalidOrders.push(`${orderId}: thiếu ${missingSkuLabel}`));
                     orderMap.forEach((orderItems, orderId) => {
@@ -2590,7 +2605,10 @@ Thời gian: ${currentTime}`;
                             allowEmptySnapshot,
                             snapshotKind: snapshotKindBySource.get(source) || 'unknown',
                             reconcileMissing: reconcileMissingBySource.get(source) === true,
-                            excludedOrderNumbers: missingSkuOrdersBySource.get(source) || [],
+                            excludedOrderNumbers: [
+                                ...(missingSkuOrdersBySource.get(source) || []),
+                                ...(untrackedAdvanceBySource.get(source) || []),
+                            ],
                         }),
                         120000,
                         `Đồng bộ ${source} lên Supabase quá lâu. Vui lòng thử lại.`,
@@ -2604,6 +2622,9 @@ Thời gian: ${currentTime}`;
                     totalSkippedUntracked += importResult.data?.skippedUntracked || 0;
                     totalShippingConfirmed += importResult.data?.shippingConfirmed || 0;
                     const mismatchCount = importResult.data?.mismatch || 0;
+                    if (importResult.data?.reconcileSkippedReason) {
+                        message.warning({ content: importResult.data.reconcileSkippedReason, duration: 10 });
+                    }
                     totalMismatch += mismatchCount;
                     const missingSkuOrders = missingSkuOrdersBySource.get(source) || [];
                     if (missingSkuOrders.length > 0) missingSkuParts.push(`${source}: ${formatMissingSkuOrders(missingSkuOrders)}`);
@@ -2799,8 +2820,8 @@ Thời gian: ${currentTime}`;
                     className="ecommerce-toolbar-button ecommerce-settings-button"
                     icon={<SettingOutlined />}
                     onClick={() => setSettingsModalVisible(true)}
-                    title="Cài đặt Telegram"
-                    aria-label="Cài đặt Telegram"
+                    title="Cài đặt nhập đơn và Telegram"
+                    aria-label="Cài đặt nhập đơn và Telegram"
                 />
                 </Space>
             </div>,
@@ -3837,7 +3858,7 @@ Thời gian: ${currentTime}`;
 
             {/* ⚙️ Settings Modal - Telegram Config */}
             <Modal
-                title="⚙️ Cài đặt Telegram"
+                title="⚙️ Cài đặt"
                 open={settingsModalVisible}
                 onCancel={() => setSettingsModalVisible(false)}
                 onOk={() => {
@@ -3863,6 +3884,37 @@ Thời gian: ${currentTime}`;
                 }}
                 width={600}
             >
+                <div style={{ display: 'flex', alignItems: 'flex-end', gap: 12, padding: 12, marginBottom: 16, border: '1px solid #f0f0f0', borderRadius: 8 }}>
+                    <div style={{ flex: 1 }}>
+                        <Typography.Text strong>Số shop TikTok</Typography.Text>
+                        <Typography.Text type="secondary" style={{ display: 'block', fontSize: 12 }}>
+                            Lần nhập TikTok có ít file hơn số shop sẽ không đưa đơn vắng mặt vào Cần kiểm tra.
+                        </Typography.Text>
+                    </div>
+                    <InputNumber
+                        min={1}
+                        max={20}
+                        precision={0}
+                        value={tiktokShopCount}
+                        onChange={(value) => setTiktokShopCount(Math.max(1, Math.floor(Number(value) || 1)))}
+                        style={{ width: 90 }}
+                    />
+                    <Button
+                        loading={savingShopCount}
+                        onClick={async () => {
+                            setSavingShopCount(true);
+                            try {
+                                const result = await window.electronAPI.appConfig.set('tiktokShopCount', tiktokShopCount);
+                                if (result?.success) message.success(`Đã lưu: ${tiktokShopCount} shop TikTok`);
+                                else message.error(result?.error || 'Không lưu được số shop TikTok.');
+                            } finally {
+                                setSavingShopCount(false);
+                            }
+                        }}
+                    >
+                        Lưu số shop
+                    </Button>
+                </div>
                 <Form
                     form={settingsForm}
                     layout="vertical"
