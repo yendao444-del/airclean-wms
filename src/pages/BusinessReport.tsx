@@ -58,6 +58,9 @@ const DEFAULT_CONFIG = {
     // Chi phí Ads theo % doanh thu
     shopeeAdsPercent: 0,    // % doanh thu Shopee
     tiktokAdsPercent: 0,    // % doanh thu TikTok
+    // Phí hoàn cố định cho mỗi đơn hoàn (tính theo Ngày hoàn của phiếu Hàng hoàn)
+    refundFeePerOrder: 30000,
+    refundFeeStartDate: '2026-12-01', // YYYY-MM-DD — phiếu hoàn trước ngày này không tính phí
 };
 
 type PNLConfig = typeof DEFAULT_CONFIG;
@@ -753,15 +756,30 @@ export default function BusinessReportPage() {
             // ⚡ Chỉ fetch từ đầu kỳ được chọn — giảm egress Supabase
             const since = dateRange[0].startOf('day').toISOString();
             const until = dateRange[1].endOf('day').toISOString();
-            const rangeDays = Math.max(dateRange[1].endOf('day').diff(dateRange[0].startOf('day'), 'day') + 1, 1);
-            const ecommerceLimit = Math.min(Math.max(rangeDays * 800, 2000), 10000);
+            // Tải đơn TMĐT theo trang đến hết — trước đây chặn ở 10.000 đơn nên kỳ dài (tháng) bị mất đơn đầu kỳ.
+            const ECOM_PAGE_SIZE = 5000;
+            const ECOM_MAX_PAGES = 40;
+            const loadAllCompletedEcom = async () => {
+                const rows: any[] = [];
+                for (let page = 0; page < ECOM_MAX_PAGES; page++) {
+                    const res = await window.electronAPI.ecommerceExports.getAll({
+                        since, until, limit: ECOM_PAGE_SIZE, skip: page * ECOM_PAGE_SIZE,
+                        statusIn: ['completed'], sinceField: 'updatedAt',
+                    });
+                    if (!res.success) return page === 0 ? res : { success: true, data: rows, partial: true };
+                    rows.push(...(res.data || []));
+                    if (!res.hasMore) return { success: true, data: rows };
+                }
+                return { success: true, data: rows, partial: true };
+            };
             // Fetch data + config song song trong 1 round duy nhất
             // Products/combos dùng cache nếu đã có — chúng ít thay đổi theo ngày
             const needProducts = !productsCacheRef.current;
             const [expRes, ecomRes, refRes, purRes, deRes, cfgRes, shopeeFeesRes, tiktokFeesRes, calculatorInputsRes, prodRes, comboRes] = await Promise.all([
                 window.electronAPI.exportOrders.getAll({ since }),
-                window.electronAPI.ecommerceExports.getAll({ since, until, limit: ecommerceLimit, statusIn: ['completed'], sinceField: 'updatedAt' }),
-                window.electronAPI.refunds.getAll({ since }),
+                loadAllCompletedEcom(),
+                // Lọc theo Ngày hoàn (không phải ngày nhập phiếu) để đếm đúng đơn hoàn trong kỳ
+                window.electronAPI.refunds.getAll({ since, sinceField: 'refundDate', limit: 10000 }),
                 window.electronAPI.purchases.getAll({ since }),
                 window.electronAPI.dailyExpenses.getAll(),
                 window.electronAPI.appConfig.get(CONFIG_KEY_PNL),
@@ -774,6 +792,7 @@ export default function BusinessReportPage() {
 
             if (expRes.success) setExportOrders(expRes.data || []);
             if (ecomRes.success) setEcomExports(ecomRes.data || []);
+            if ((ecomRes as any).partial) message.warning('Chưa tải đủ đơn TMĐT của kỳ này, số liệu có thể thiếu. Hãy bấm Làm mới dữ liệu.');
             if (refRes.success) setRefunds(refRes.data || []);
             if (purRes.success) setPurchases(purRes.data || []);
             if (deRes.success) setDailyExpenses(deRes.data || []);
@@ -1033,7 +1052,26 @@ export default function BusinessReportPage() {
         // === E. VẬN CHUYỂN & HOÀN (từ dailyExpenses) ===
         const totalShipping = filteredDailyExpenses.reduce((s, d) => s + (d.shippingCost || 0), 0);
         const totalReturnCost = filteredDailyExpenses.reduce((s, d) => s + (d.returnCost || 0), 0);
-        const totalShipReturn = totalShipping + totalReturnCost;
+
+        // === E1. PHÍ HOÀN ĐƠN (cố định / đơn, từ phiếu Hàng hoàn, mọi trạng thái) ===
+        const refundFeePerOrder = Math.max(Number(config.refundFeePerOrder) || 0, 0);
+        const refundFeeStartDate = config.refundFeeStartDate
+            ? dayjs(config.refundFeeStartDate).format('YYYY-MM-DD')
+            : '';
+        const refundFeeOrderMap = new Map<string, any>();
+        if (refundFeePerOrder > 0) {
+            for (const r of filteredRefunds) {
+                const refundDay = dayjs(r.refundDate).format('YYYY-MM-DD');
+                if (refundFeeStartDate && refundDay < refundFeeStartDate) continue;
+                // Mỗi mã đơn chỉ tính 1 lần
+                const orderKey = String(r.orderNumber || r.refundCode || `#${r.id}`).trim();
+                if (!refundFeeOrderMap.has(orderKey)) refundFeeOrderMap.set(orderKey, r);
+            }
+        }
+        const refundFeeOrders = Array.from(refundFeeOrderMap.values());
+        const totalRefundFee = refundFeeOrders.length * refundFeePerOrder;
+
+        const totalShipReturn = totalShipping + totalReturnCost + totalRefundFee;
 
         // === E2. HOA HỒNG AFFILIATE (từ dailyExpenses) ===
         // (affiliate đã được tính từ feeConfig ở trên)
@@ -1090,6 +1128,7 @@ export default function BusinessReportPage() {
             totalShopeeAds, totalTiktokAds, totalAds,
             // Shipping
             totalShipping, totalReturnCost, totalShipReturn,
+            refundFeeOrders, refundFeePerOrder, totalRefundFee,
 
             // Opex
             monthlyTotal, dailyOpex, totalOpex, opexDetails,
@@ -1285,7 +1324,8 @@ export default function BusinessReportPage() {
         // D3. Vận chuyển & Hoàn
         rows.push({ key: 'ship', name: 'D3. Vận chuyển & Hoàn hàng', amount: pnl.totalShipReturn, pctVal: pct(pnl.totalShipReturn), isParent: true, indent: 1, section: 'ship' });
         rows.push({ key: 'ship-out',    name: 'Phí ship gửi',           amount: pnl.totalShipping,   pctVal: pct(pnl.totalShipping),   isChild: true, indent: 2, drillable: pnl.totalShipping > 0,   section: 'ship' });
-        rows.push({ key: 'ship-return', name: 'Phí hoàn + hàng hỏng',   amount: pnl.totalReturnCost, pctVal: pct(pnl.totalReturnCost), isChild: true, indent: 2, drillable: pnl.totalReturnCost > 0, section: 'ship' });
+        rows.push({ key: 'ship-refund-fee', name: `Phí hoàn đơn (${fmt(pnl.refundFeePerOrder)}đ × ${pnl.refundFeeOrders.length} đơn)`, amount: pnl.totalRefundFee, pctVal: pct(pnl.totalRefundFee), isChild: true, indent: 2, drillable: pnl.totalRefundFee > 0, section: 'ship' });
+        rows.push({ key: 'ship-return', name: 'Phí hoàn + hàng hỏng',  amount: pnl.totalReturnCost, pctVal: pct(pnl.totalReturnCost), isChild: true, indent: 2, drillable: pnl.totalReturnCost > 0, section: 'ship' });
 
         // ── E. CHI PHÍ QUẢN LÝ ──────────────────────────────────────
         rows.push({ key: 'ga-header', name: 'E. CHI PHÍ QUẢN LÝ DOANH NGHIỆP', amount: pnl.gaExpenses, pctVal: pct(pnl.gaExpenses), isGroup: true, section: 'opex' });
@@ -1529,6 +1569,19 @@ export default function BusinessReportPage() {
                 type = 'expenses';
                 data = filteredDailyExpenses.filter(d => d.shippingCost > 0).map((d, i) => ({
                     key: i, date: dayjs(d.date).format('DD/MM/YYYY'), label: 'Phí ship', amount: d.shippingCost || 0, note: d.otherNote || '',
+                }));
+                break;
+            }
+            case 'ship-refund-fee': {
+                title = `Chi tiết Phí hoàn đơn (${fmt(pnl.totalRefundFee)}đ)`;
+                type = 'expenses';
+                const refundStatusLabel: Record<string, string> = { pending: 'Chờ nhận', received: 'Đã nhận', completed: 'Hoàn tất', lost: 'Thất lạc' };
+                data = pnl.refundFeeOrders.map((r: any, i: number) => ({
+                    key: i,
+                    date: dayjs(r.refundDate).format('DD/MM/YYYY'),
+                    label: `${r.orderNumber || r.refundCode || `#${r.id}`}${r.customerName ? ` · ${r.customerName}` : ''}`,
+                    amount: pnl.refundFeePerOrder,
+                    note: refundStatusLabel[r.status] || r.status || '',
                 }));
                 break;
             }
@@ -1837,7 +1890,7 @@ export default function BusinessReportPage() {
                                     'selling-header': 'Chi phí bán hàng = Phí sàn TMĐT + Chi phí quảng cáo (Ads) + Phí vận chuyển & hoàn hàng.',
                                     'platform': 'Phí sàn = Hoa hồng, phí thanh toán, phí xử lý... mà Shopee/TikTok trừ trên mỗi đơn hàng.',
                                     'ads': 'Chi phí Marketing = % doanh thu từng sàn (Shopee Ads + TikTok Ads) + chi phí ads thực tế nhập hàng ngày.',
-                                    'ship': 'Phí ship gửi hàng cho khách + chi phí xử lý đơn hoàn, hàng hỏng.',
+                                    'ship': 'Phí ship gửi hàng cho khách + phí hoàn cố định mỗi đơn hoàn + chi phí xử lý đơn hoàn, hàng hỏng nhập tay.',
                                     'ga-header': 'Chi phí quản lý = Thuê kho, điện, nước, lương, bảo hiểm, phần mềm... (nhập trong Cấu hình).',
                                     'net': 'Lợi nhuận ròng = Lợi nhuận gộp − Chi phí bán hàng − Chi phí quản lý. Đây là số tiền thực lãi.',
                                 };
@@ -1962,7 +2015,7 @@ export default function BusinessReportPage() {
                 width={760}
             >
                 <Form form={form} layout="vertical" onFinish={handleSaveConfig}>
-                    <Collapse defaultActiveKey={['platform-categories', 'shopee-fees', 'tiktok-fees', 'ads', 'opex']} ghost>
+                    <Collapse defaultActiveKey={['platform-categories', 'shopee-fees', 'tiktok-fees', 'ads', 'refund-fee', 'opex']} ghost>
                         <Panel header="🏷️ Ngành hàng áp dụng" key="platform-categories">
                             <div style={{ border: '1px solid #edf0f2', borderRadius: 10, overflow: 'hidden', background: '#fff' }}>
                                 <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 12, padding: '12px 14px', borderBottom: '1px solid #edf0f2' }}>
@@ -2100,6 +2153,42 @@ export default function BusinessReportPage() {
                                         </Form.Item>
                                     </div>
                                 ))}
+                            </div>
+                        </Panel>
+
+                        <Panel header="↩️ Phí hoàn đơn" key="refund-fee">
+                            <Text type="secondary" style={{ fontSize: 11, display: 'block', marginBottom: 12 }}>
+                                <InfoCircleOutlined /> Mỗi đơn trong Hàng hoàn (mọi trạng thái) tính 1 lần phí, theo Ngày hoàn, từ ngày áp dụng trở đi
+                            </Text>
+                            <div style={{ border: '1px solid #edf0f2', borderRadius: 10, overflow: 'hidden', background: '#fff' }}>
+                                <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 12, padding: '11px 14px', borderBottom: '1px solid #edf0f2' }}>
+                                    <span style={{ width: 36, height: 36, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', borderRadius: 9, background: '#fff1f0', fontSize: 18 }}>↩️</span>
+                                    <div style={{ flex: 1, minWidth: 180 }}>
+                                        <Text strong>Phí hoàn mỗi đơn</Text>
+                                        <Text type="secondary" style={{ display: 'block', fontSize: 11 }}>Cộng vào D3. Vận chuyển & Hoàn hàng</Text>
+                                    </div>
+                                    <Form.Item name="refundFeePerOrder" style={{ margin: 0 }}>
+                                        <InputNumber<number>
+                                            style={{ width: 180 }} min={0} step={1000} addonAfter="đ"
+                                            formatter={value => `${value}`.replace(/\B(?=(\d{3})+(?!\d))/g, ',')}
+                                            parser={(value) => Number(String(value || '').replace(/,/g, ''))}
+                                        />
+                                    </Form.Item>
+                                </div>
+                                <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 12, padding: '11px 14px' }}>
+                                    <span style={{ width: 36, height: 36, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', borderRadius: 9, background: '#fff1f0', fontSize: 18 }}>📅</span>
+                                    <div style={{ flex: 1, minWidth: 180 }}>
+                                        <Text strong>Áp dụng từ ngày</Text>
+                                        <Text type="secondary" style={{ display: 'block', fontSize: 11 }}>Phiếu hoàn trước ngày này không tính phí</Text>
+                                    </div>
+                                    <Form.Item
+                                        name="refundFeeStartDate" style={{ margin: 0 }}
+                                        getValueProps={(value) => ({ value: value ? dayjs(value) : null })}
+                                        normalize={(value) => (value ? dayjs(value).format('YYYY-MM-DD') : '')}
+                                    >
+                                        <DatePicker style={{ width: 180 }} format="DD/MM/YYYY" allowClear={false} />
+                                    </Form.Item>
+                                </div>
                             </div>
                         </Panel>
 

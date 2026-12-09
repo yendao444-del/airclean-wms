@@ -6,6 +6,7 @@ import {
     WarningOutlined, CloseCircleOutlined, InfoCircleOutlined, DeleteOutlined,
     EnterOutlined, EyeOutlined, FolderOpenOutlined,
 } from '@ant-design/icons';
+import { readMarketplaceWorkbook } from '../lib/shopeeWorkbook';
 import './OrderPicking.css';
 
 const { Text } = Typography;
@@ -356,8 +357,10 @@ function buildShopeeMapping(headers: string[]): ColumnMapping {
     const productName = findHeaderIndex(headers, ['ten san pham', 'product name']);
     const variantName = findHeaderIndex(headers, ['ten phan loai hang', 'phan loai hang', 'variation', 'variant']);
     const quantity = findHeaderIndex(headers, ['so luong', 'quantity', 'qty']);
+    const sku = findHeaderIndex(headers, ['sku phan loai hang']);
 
     if (tracking >= 0) enhanced.tracking = tracking;
+    if (sku >= 0) enhanced.sku = sku;
     if (productName >= 0) enhanced.productName = productName;
     if (variantName >= 0) enhanced.variantName = variantName;
     if (quantity >= 0) enhanced.quantity = quantity;
@@ -590,8 +593,15 @@ export default function OrderPickingPage() {
                 const isCSV = file.name.toLowerCase().endsWith('.csv');
                 const XLSX = await import('xlsx');
                 const workbook = XLSX.read(data, { type: isCSV ? 'string' : 'binary' });
-                const sheet = workbook.Sheets[workbook.SheetNames[0]];
-                const rows = XLSX.utils.sheet_to_json(sheet, { header: 1 }) as any[][];
+                const workbookData = readMarketplaceWorkbook(workbook, XLSX);
+                let rows: any[][];
+                if (workbookData.shopeeSkuHeader) {
+                    // Shopee "All": gộp trang orders và Advance Fulfilment thành một bảng.
+                    const headers = Array.from(new Set(workbookData.jsonData.flatMap(row => Object.keys(row))));
+                    rows = [headers, ...workbookData.jsonData.map(row => headers.map(header => row[header] ?? ''))];
+                } else {
+                    rows = XLSX.utils.sheet_to_json(workbookData.worksheet, { header: 1 }) as any[][];
+                }
 
                 if (rows.length < 2) {
                     message.warning(`⚠️ File "${file.name}" không có dữ liệu!`);

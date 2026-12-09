@@ -25,6 +25,7 @@ import {
 import { EditOutlined, DeleteOutlined, SendOutlined, FormOutlined, FileExcelOutlined, ScanOutlined, MoreOutlined, DownloadOutlined, BarcodeOutlined, FolderOpenOutlined, SettingOutlined, SearchOutlined, UserOutlined, ClockCircleOutlined, ThunderboltOutlined, CheckCircleOutlined, CloseCircleOutlined, DownOutlined } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
+import { readMarketplaceWorkbook } from '../lib/shopeeWorkbook';
 import './EcommerceExport.css';
 
 const { Title, Text } = Typography;
@@ -357,6 +358,17 @@ function isShopeeGiftOrPromotionLine(productName: any): boolean {
     const normalized = normalizeHeaderText(productName);
     return normalized.includes('qua chi tang khong ban')
         || (normalized.includes('qua tang') && normalized.includes('khong ban'));
+}
+
+const MAX_SNAPSHOT_EXPORT_GAP_MS = 2 * 60 * 60 * 1000;
+
+/** Giờ xuất trong tên file TikTok, vd. "Chờ vận chuyển đơn hàng-2026-12-09-17_20.xlsx". */
+function parseExportTimeFromFileName(fileName: string): number | null {
+    const match = String(fileName || '').match(/(\d{4})-(\d{2})-(\d{2})-(\d{2})_(\d{2})/);
+    if (!match) return null;
+    const [, year, month, day, hour, minute] = match.map(Number);
+    const time = Date.UTC(year, month - 1, day, hour, minute);
+    return Number.isNaN(time) ? null : time;
 }
 
 function hasUsableTracking(value: any): boolean {
@@ -1507,8 +1519,7 @@ Thời gian: ${currentTime}`;
                     const isCSV = file.name.toLowerCase().endsWith('.csv');
                     const XLSX = await import('xlsx');
                     const workbook = XLSX.read(data, { type: isCSV ? 'string' : 'binary' });
-                    const sheet = workbook.Sheets[workbook.SheetNames[0]];
-                    const json = XLSX.utils.sheet_to_json(sheet) as any[];
+                    const json = readMarketplaceWorkbook(workbook, XLSX).jsonData as any[];
 
                     if (json.length === 0) {
                         message.warning('File Excel trong!');
@@ -1516,7 +1527,13 @@ Thời gian: ${currentTime}`;
                     }
 
                     // Tìm cá»™t có từ khóa "Mã Vận Đơn", "Tracking", v.v.
-                    const firstRow = json[0] || {};
+                    // sheet_to_json bỏ ô trống, nên gom tên cột từ mọi dòng thay vì chỉ dòng đầu.
+                    const firstRow: Record<string, any> = {};
+                    for (const row of json) {
+                        for (const key of Object.keys(row)) {
+                            if (!(key in firstRow)) firstRow[key] = row[key];
+                        }
+                    }
                     let trackingKey = Object.keys(firstRow).find(k =>
                         k.toLowerCase().includes('mã vận đơn') ||
                         k.toLowerCase().includes('tracking') ||
@@ -1913,9 +1930,8 @@ Thời gian: ${currentTime}`;
                 const isCSV = file.name.toLowerCase().endsWith('.csv');
                 const XLSX = await import('xlsx');
                 const workbook = XLSX.read(data, { type: isCSV ? 'string' : 'binary' });
-                const sheetName = workbook.SheetNames[0];
-                const worksheet = workbook.Sheets[sheetName];
-                const jsonData = XLSX.utils.sheet_to_json(worksheet);
+                // Shopee "All" có thêm trang Advance Fulfilment (Gói Sẵn Giao Nhanh).
+                const { worksheet, jsonData, shopeeSkuHeader: workbookSkuHeader, advanceFulfilmentOnly } = readMarketplaceWorkbook(workbook, XLSX);
 
                 console.log('📊 Raw Excel data:', jsonData);
 
@@ -1945,7 +1961,7 @@ Thời gian: ${currentTime}`;
                 const invalidOrders: string[] = [];
 
                 // Shopee: column T is the only source of truth for SKU.
-                const shopeeSkuHeader = isShopee ? getShopeeSkuHeader(worksheet, jsonData) : '';
+                const shopeeSkuHeader = isShopee ? (workbookSkuHeader || getShopeeSkuHeader(worksheet, jsonData)) : '';
                 if (isShopee) console.log('🔑 Shopee SKU header detected:', shopeeSkuHeader || '(KHÔNG TÌM THẤY)');
                 if (isShopee && !shopeeSkuHeader) {
                     message.error('File Shopee thiếu cột T: SKU phân loại hàng. Không import để tránh trừ sai tồn.');
@@ -2168,7 +2184,8 @@ Thời gian: ${currentTime}`;
                             records: newEcommerceExports,
                             allowEmptySnapshot,
                             snapshotKind,
-                            reconcileMissing: isAuthoritativePendingSnapshot(file.name, source, jsonData),
+                            // File chỉ có đơn đóng gói sẵn không chứa đơn thường: không đối soát vắng mặt.
+                            reconcileMissing: !advanceFulfilmentOnly && isAuthoritativePendingSnapshot(file.name, source, jsonData),
                             excludedOrderNumbers: missingSkuOrders,
                         }),
                             120000,
@@ -2274,6 +2291,8 @@ Thời gian: ${currentTime}`;
             const reconcileMissingBySource = new Map<string, boolean>();
             const snapshotKindBySource = new Map<string, MarketplaceSnapshotKind>();
             const missingSkuOrdersBySource = new Map<string, string[]>();
+            const orderIdsBySource = new Map<string, Set<string>>();
+            const exportTimesBySource = new Map<string, Array<{ name: string; time: number }>>();
             const missingSkuParts: string[] = [];
             // Xử lý từng file
             for (const [fileIndex, fileData] of files.entries()) {
@@ -2297,9 +2316,7 @@ Thời gian: ${currentTime}`;
                     } else {
                         workbook = XLSX.read(bytes, { type: 'array' });
                     }
-                    const sheetName = workbook.SheetNames[0];
-                    const worksheet = workbook.Sheets[sheetName];
-                    const jsonData = XLSX.utils.sheet_to_json(worksheet);
+                    const { worksheet, jsonData, shopeeSkuHeader: workbookSkuHeader, advanceFulfilmentOnly } = readMarketplaceWorkbook(workbook, XLSX);
 
                     // Detect source
                     const firstRow: any = jsonData[0] || {};
@@ -2319,14 +2336,30 @@ Thời gian: ${currentTime}`;
                     }
 
                     // 🚫 Thu thập Order IDs cho đối soát (gom từ vòng lặp chính, không cần re-parse)
-                    if ((snapshotFilesBySource.get(fileSource)?.length || 0) > 0) {
-                        throw new Error(`Thư mục có nhiều file ${fileSource}. Chỉ giữ một file snapshot mới nhất cho mỗi sàn để đối soát chính xác.`);
+                    // Nhiều file cùng sàn (vd. nhiều shop) được gộp thành một snapshot,
+                    // nhưng phải cùng loại báo cáo để đối soát đúng.
+                    const previousKind = snapshotKindBySource.get(fileSource);
+                    if (previousKind && previousKind !== snapshotKind) {
+                        throw new Error(`Thư mục trộn báo cáo ${fileSource} khác loại (Chờ lấy hàng và Đang giao). Mỗi lần chỉ nhập một loại báo cáo.`);
+                    }
+                    // Tên file TikTok có giờ xuất: các shop phải xuất cùng đợt, tránh lẫn file cũ
+                    // (file cũ không trùng mã đơn nên kiểm tra trùng đơn không bắt được).
+                    const exportedAt = parseExportTimeFromFileName(fileData.name);
+                    if (exportedAt !== null) {
+                        const otherFile = (exportTimesBySource.get(fileSource) || [])
+                            .find((entry) => Math.abs(entry.time - exportedAt) > MAX_SNAPSHOT_EXPORT_GAP_MS);
+                        if (otherFile) {
+                            throw new Error(`File ${fileSource} xuất cách file "${otherFile.name}" hơn 2 tiếng. Hãy xuất lại file của tất cả các shop cùng lúc để đối soát chính xác.`);
+                        }
+                        if (!exportTimesBySource.has(fileSource)) exportTimesBySource.set(fileSource, []);
+                        exportTimesBySource.get(fileSource)!.push({ name: fileData.name, time: exportedAt });
                     }
                     if (!snapshotFilesBySource.has(fileSource)) snapshotFilesBySource.set(fileSource, []);
                     snapshotFilesBySource.get(fileSource)!.push(fileData.name);
+                    // Chỉ đối soát vắng mặt khi mọi file của sàn đều là danh sách chờ lấy hàng đầy đủ.
                     reconcileMissingBySource.set(
                         fileSource,
-                        snapshotKind === 'pending',
+                        (reconcileMissingBySource.get(fileSource) ?? true) && snapshotKind === 'pending' && !advanceFulfilmentOnly,
                     );
                     snapshotKindBySource.set(fileSource, snapshotKind);
                     // Process same as handleImportExcel
@@ -2334,7 +2367,7 @@ Thời gian: ${currentTime}`;
                     const invalidOrders: string[] = [];
 
                     // Shopee: column T is the only source of truth for SKU.
-                    const shopeeSkuHeader = isShopee ? getShopeeSkuHeader(worksheet, jsonData) : '';
+                    const shopeeSkuHeader = isShopee ? (workbookSkuHeader || getShopeeSkuHeader(worksheet, jsonData)) : '';
                     if (isShopee) console.log('🔑 [Folder] Shopee SKU header detected:', shopeeSkuHeader || '(KHÔNG TÌM THẤY)');
                     if (isShopee && !shopeeSkuHeader) {
                         throw new Error('File Shopee thiếu cột T: SKU phân loại hàng.');
@@ -2451,7 +2484,16 @@ Thời gian: ${currentTime}`;
                     const missingSkuLabel = isTikTok ? 'Seller SKU' : 'SKU ở cột T';
                     const missingTimeLabel = isTikTok ? 'Created Time (cột Y)' : 'Ngày đặt hàng (cột C)';
                     const missingSkuOrders = removeOrdersMissingSku(orderMap);
-                    missingSkuOrdersBySource.set(fileSource, missingSkuOrders);
+                    // Hai shop khác nhau không trùng mã đơn; trùng nghĩa là cùng shop xuất 2 lần (có thể lẫn file cũ).
+                    const fileOrderIds = [...orderMap.keys(), ...missingSkuOrders];
+                    if (!orderIdsBySource.has(fileSource)) orderIdsBySource.set(fileSource, new Set());
+                    const sourceOrderIds = orderIdsBySource.get(fileSource)!;
+                    const overlappingIds = fileOrderIds.filter((orderId) => sourceOrderIds.has(orderId));
+                    if (overlappingIds.length > 0) {
+                        throw new Error(`Trùng ${overlappingIds.length} mã đơn với file ${fileSource} khác trong thư mục (vd. ${overlappingIds[0]}). Có thể là cùng một shop xuất 2 lần: chỉ giữ file mới nhất của mỗi shop.`);
+                    }
+                    fileOrderIds.forEach((orderId) => sourceOrderIds.add(orderId));
+                    missingSkuOrdersBySource.set(fileSource, [...(missingSkuOrdersBySource.get(fileSource) || []), ...missingSkuOrders]);
                     // Cả file đều thiếu SKU thì báo lỗi, không coi là snapshot rỗng.
                     if (orderMap.size === 0) missingSkuOrders.forEach((orderId) => invalidOrders.push(`${orderId}: thiếu ${missingSkuLabel}`));
                     orderMap.forEach((orderItems, orderId) => {
