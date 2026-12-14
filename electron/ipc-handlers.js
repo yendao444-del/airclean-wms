@@ -2210,8 +2210,8 @@ const DATA_SAFETY_MUTABLE_CONFIG_KEYS = new Set([
 ]);
 
 function getDataSafetyBlockedOperation(channel, args) {
-  // This account uses the revision-checked catalog-only write in the handler.
-  if (channel === "products:update" && isDedicatedReceivingOperator()) {
+  // These accounts use the revision-checked write in the handler.
+  if (channel === "products:update" && isNonAdminProductEditor()) {
     return null;
   }
   if (
@@ -2820,6 +2820,17 @@ function isDedicatedReceivingOperator(session = currentSession) {
       DEDICATED_RECEIVING_OPERATOR_USERNAME &&
     session?.role !== "admin"
   );
+}
+
+// Managers and the dedicated receiving operator edit the product catalogue
+// (including cost) through the revision-checked write in products:update.
+// Stock stays admin-only and is never changed from the edit form.
+function isNonAdminProductEditor(session = currentSession) {
+  return isDedicatedReceivingOperator(session) || session?.role === "manager";
+}
+
+function canSeeProductCost(session = currentSession) {
+  return session?.role === "admin" || isNonAdminProductEditor(session);
 }
 
 function requireReceivingOperatorRole(...roles) {
@@ -3772,12 +3783,12 @@ function getProductTotalStock(product) {
   return Number(product?.stock || 0);
 }
 
-function stripStockFromVariants(variants) {
+function stripStockFromVariants(variants, keepCost = false) {
   if (!variants) return variants;
   return JSON.stringify(
     parseJsonArray(variants).map((variant) => {
       const { stock, cost, minStock, maxStock, ...safeVariant } = variant || {};
-      return { ...safeVariant, available: Number(stock || 0) > 0 };
+      return { ...safeVariant, ...(keepCost && { cost }), available: Number(stock || 0) > 0 };
     }),
   );
 }
@@ -3785,9 +3796,12 @@ function stripStockFromVariants(variants) {
 function sanitizeProductForNonAdmin(product) {
   if (!product) return product;
   const { stock, minStock, maxStock, cost, variants, ...safeProduct } = product;
+  // Product editors (managers, receiving operator) may see cost, never stock.
+  const keepCost = canSeeProductCost();
   return {
     ...safeProduct,
-    variants: stripStockFromVariants(variants),
+    ...(keepCost && { cost }),
+    variants: stripStockFromVariants(variants, keepCost),
     available: getProductTotalStock(product) > 0,
   };
 }
@@ -4404,66 +4418,49 @@ ipcMain.handle("products:create", async (event, data) => {
 
 ipcMain.handle("products:update", async (event, id, data) => {
   const actor = currentSession;
-  const isRestrictedEditor = isDedicatedReceivingOperator(actor);
   const conflictMessage = "Sản phẩm đã được cập nhật từ máy khác hoặc không còn tồn tại. Vui lòng tải lại danh sách rồi sửa lại.";
+  let usesRevision = false;
   try {
     requireReceivingOperatorRole("admin", "manager");
     if (!prisma) throw new Error("Prisma not available");
     const isAdmin = isAdminSession();
-    if (isRestrictedEditor) {
-      const { name, categoryId, price, unit, expectedUpdatedAt, ...otherFields } = data || {};
-      if (Object.keys(otherFields).length > 0) {
-        throw new Error("Bạn chỉ được sửa tên, danh mục, đơn vị tính và giá bán của sản phẩm.");
-      }
-      const revision = typeof expectedUpdatedAt === "string" ? new Date(expectedUpdatedAt) : null;
+    data = data || {};
+    const hasField = (field) => Object.prototype.hasOwnProperty.call(data, field);
+
+    // Managers and the receiving operator edit the full catalogue (including
+    // cost) but never stock: they do not see it, so stock fields are refused
+    // and variant stock is always carried over from the database below.
+    if (!isAdmin && ["stock", "minStock", "maxStock"].some(hasField)) {
+      throw new Error(
+        "Không được sửa tồn kho hoặc định mức tồn tại màn hình Sửa sản phẩm. Dùng Nhập hàng hoặc Kiểm kho.",
+      );
+    }
+
+    // Revision check: the save only applies to the version the editor loaded,
+    // so a concurrent change from another machine is never overwritten.
+    let revision = null;
+    if (data.expectedUpdatedAt !== undefined && data.expectedUpdatedAt !== null) {
+      revision = typeof data.expectedUpdatedAt === "string" ? new Date(data.expectedUpdatedAt) : null;
       if (!revision || !Number.isFinite(revision.getTime())) {
         throw new Error("Phiên bản sản phẩm không hợp lệ. Vui lòng tải lại danh sách sản phẩm.");
       }
-      if (
-        typeof name !== "string" || !name.trim() ||
-        typeof unit !== "string" || !unit.trim() ||
-        !Number.isFinite(price) || price < 0 ||
-        (categoryId !== null && (!Number.isInteger(categoryId) || categoryId <= 0))
-      ) {
-        throw new Error("Vui lòng kiểm tra tên, đơn vị tính, danh mục và giá bán sản phẩm.");
-      }
+    }
+    if (!isAdmin && !revision) {
+      throw new Error("Phiên bản sản phẩm không hợp lệ. Vui lòng tải lại danh sách sản phẩm.");
+    }
+    usesRevision = !!revision;
 
-      const changes = { name: name.trim(), categoryId, price, unit: unit.trim() };
-      const product = await prisma.product.update({
-        where: { id, updatedAt: revision },
-        data: {
-          ...changes,
-          updatedAt: new Date(Math.max(Date.now(), revision.getTime() + 1)),
-        },
-        include: { category: true },
-      });
-      void logActivity({
-        module: "products",
-        action: "UPDATE",
-        description: `Cập nhật sản phẩm "${product.name}"`,
-        recordId: product.id,
-        recordName: product.name,
-        changes,
-        userName: actor.username,
-        userId: actor.id,
-      });
-      return { success: true, data: sanitizeProductForNonAdmin(product) };
-    }
-    if (
-      !isAdmin &&
-      ["stock", "minStock", "variants"].some((field) =>
-        Object.prototype.hasOwnProperty.call(data || {}, field),
-      )
-    ) {
-      throw new Error(
-        "Managers cannot change inventory, stock thresholds, or variant inventory.",
-      );
-    }
     const existingProduct = await prisma.product.findUnique({ where: { id } });
-    if (!existingProduct) throw new Error("Không tìm thấy sản phẩm.");
+    if (!existingProduct) {
+      if (usesRevision) return { success: false, conflict: true, error: conflictMessage };
+      throw new Error("Không tìm thấy sản phẩm.");
+    }
+    if (revision && new Date(existingProduct.updatedAt).getTime() !== revision.getTime()) {
+      return { success: false, conflict: true, error: conflictMessage };
+    }
 
     if (
-      Object.prototype.hasOwnProperty.call(data || {}, "stock") &&
+      hasField("stock") &&
       Number(data.stock) !== Number(existingProduct.stock)
     ) {
       throw new Error(
@@ -4486,11 +4483,7 @@ ipcMain.handle("products:update", async (event, id, data) => {
           .filter((variant) => String(variant?.sku || "").trim())
           .map((variant) => [String(variant.sku).trim(), variant]),
       );
-      const nextSkus = new Set(
-        nextVariants
-          .map((variant) => String(variant?.sku || "").trim())
-          .filter(Boolean),
-      );
+      const nextSkus = new Set(nextVariantSkus);
       const removedWithStock = previousVariants.filter((variant) => {
         const sku = String(variant?.sku || "").trim();
         return sku && !nextSkus.has(sku) && Number(variant?.stock || 0) !== 0;
@@ -4504,41 +4497,44 @@ ipcMain.handle("products:update", async (event, id, data) => {
         nextVariants.map((variant) => {
           const sku = String(variant?.sku || "").trim();
           const existingVariant = previousBySku.get(sku);
-          return {
-            ...variant,
+          // "available" is a display flag added for non-admin reads.
+          const { available, ...rest } = variant || {};
+          const next = {
+            ...rest,
             stock: existingVariant ? Number(existingVariant.stock || 0) : 0,
           };
+          if (!isAdmin) {
+            // Stock thresholds are hidden from non-admin editors: keep them.
+            for (const field of ["minStock", "maxStock"]) {
+              if (existingVariant && existingVariant[field] !== undefined) next[field] = existingVariant[field];
+              else delete next[field];
+            }
+          }
+          return next;
         }),
       );
     }
 
-    const updateData = isAdmin
-      ? {
-          ...(data.sku && { sku: data.sku }),
-          ...(data.barcode && { barcode: data.barcode }),
-          ...(data.name && { name: data.name }),
-          ...(data.categoryId && { categoryId: data.categoryId }),
-          ...(data.price !== undefined && { price: data.price }),
-          ...(data.cost !== undefined && { cost: data.cost }),
-          ...(data.minStock !== undefined && { minStock: data.minStock }),
-          ...(data.unit && { unit: data.unit }),
-          ...(data.status && { status: data.status }),
-          ...(protectedVariants !== undefined && {
-            variants: protectedVariants,
-            stock: parseJsonArray(protectedVariants).reduce(
-              (total, variant) => total + Number(variant?.stock || 0),
-              0,
-            ),
-          }),
-        }
-      : {
-          ...(data.name && { name: data.name }),
-          ...(data.categoryId && { categoryId: data.categoryId }),
-          ...(data.price !== undefined && { price: data.price }),
-          ...(data.unit && { unit: data.unit }),
-        };
+    const updateData = {
+      ...(isAdmin && data.sku && { sku: data.sku }),
+      ...(data.barcode && { barcode: data.barcode }),
+      ...(data.name && { name: data.name }),
+      ...(data.categoryId && { categoryId: data.categoryId }),
+      ...(data.price !== undefined && { price: data.price }),
+      ...(data.cost !== undefined && { cost: data.cost }),
+      ...(isAdmin && data.minStock !== undefined && { minStock: data.minStock }),
+      ...(data.unit && { unit: data.unit }),
+      ...(data.status && { status: data.status }),
+      ...(protectedVariants !== undefined && {
+        variants: protectedVariants,
+        stock: parseJsonArray(protectedVariants).reduce(
+          (total, variant) => total + Number(variant?.stock || 0),
+          0,
+        ),
+      }),
+    };
     const product = await prisma.product.update({
-      where: { id },
+      where: revision ? { id, updatedAt: revision } : { id },
       data: updateData,
       include: { category: true },
     });
@@ -4550,7 +4546,8 @@ ipcMain.handle("products:update", async (event, id, data) => {
       recordId: product.id,
       recordName: product.name,
       changes: data,
-      userName: data.userName || "Admin",
+      userName: actor?.username || data.userName || "Admin",
+      userId: actor?.id,
     });
     return {
       success: true,
@@ -4559,7 +4556,7 @@ ipcMain.handle("products:update", async (event, id, data) => {
   } catch (error) {
     console.error("❌ Update product error:", error.code, error.message);
 
-    if (isRestrictedEditor && error.code === "P2025") {
+    if (usesRevision && error.code === "P2025") {
       return { success: false, conflict: true, error: conflictMessage };
     }
 
@@ -23291,6 +23288,9 @@ const COMBO_ACCESS = Object.freeze({
 function requireComboAccess(action) {
   const roles = COMBO_ACCESS[action];
   if (!roles) throw new Error("Unsupported combo action.");
+  // The receiving operator edits products like a manager, including the
+  // combo price/quantity synced from the product edit form.
+  if (action === "update" && isDedicatedReceivingOperator()) return;
   requireRole(...roles);
 }
 

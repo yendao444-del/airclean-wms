@@ -2,7 +2,6 @@ import { useState, useEffect, useMemo, useRef } from 'react';
 import {
     Card,
     Button,
-    ConfigProvider,
     Table,
     Modal,
     Form,
@@ -23,7 +22,6 @@ import type { MenuProps } from 'antd';
 import { useCurrentUser } from '../lib/hooks/useCurrentUser';
 import { useAuth } from '../contexts/AuthContext';
 import { usePageHeader } from '../contexts/PageHeaderContext';
-import { isDedicatedReceivingOperator } from '../lib/permissions';
 import './Products.css';
 
 const { Title } = Typography;
@@ -59,7 +57,6 @@ export default function ProductsPage() {
     const [loading, setLoading] = useState(false);
     const [modalVisible, setModalVisible] = useState(false);
     const [editingProduct, setEditingProduct] = useState<Product | null>(null);
-    const isBasicProductEdit = !!editingProduct && !canViewInventoryStock && isDedicatedReceivingOperator(user?.username);
     const [variants, setVariants] = useState<any[]>([]);
     const [categoryModalVisible, setCategoryModalVisible] = useState(false);
     const [editingCategory, setEditingCategory] = useState<Category | null>(null);
@@ -603,8 +600,8 @@ export default function ProductsPage() {
             ...v,
             cost: bulkCost || v.cost,
             price: bulkPrice || v.price,
-            // Chỉ update stock nếu không bị khóa (không phải variant cũ)
-            stock: !v.isOriginal && bulkStock ? bulkStock : v.stock
+            // Chỉ update stock nếu không bị khóa (không phải variant cũ) và là admin
+            stock: canViewInventoryStock && !v.isOriginal && bulkStock ? bulkStock : v.stock
         }));
 
         setVariants(updatedVariants);
@@ -619,40 +616,6 @@ export default function ProductsPage() {
 
     const handleSubmit = async (values: any) => {
         try {
-            if (editingProduct && isBasicProductEdit) {
-                const result = await window.electronAPI.products.update(editingProduct.id, {
-                    name: values.name,
-                    categoryId: values.categoryId ?? null,
-                    unit: values.unit,
-                    price: values.price ?? 0,
-                    expectedUpdatedAt: new Date(editingProduct.updatedAt).toISOString(),
-                });
-                if (!result.success || !result.data) {
-                    if (result.conflict) {
-                        Modal.confirm({
-                            title: 'Tải lại dữ liệu sản phẩm?',
-                            content: 'Sản phẩm đã thay đổi hoặc không còn tồn tại. Tải lại sẽ bỏ phần chỉnh sửa chưa lưu.',
-                            okText: 'Tải lại danh sách',
-                            cancelText: 'Quay lại',
-                            onOk: async () => {
-                                setModalVisible(false);
-                                await loadProducts();
-                            },
-                        });
-                    } else {
-                        message.error(result.error || 'Không thể cập nhật');
-                    }
-                    return;
-                }
-                const { name, categoryId, category, unit, price, updatedAt } = result.data;
-                setProducts(current => current.map(product => product.id === editingProduct.id
-                    ? { ...product, name, categoryId, category, unit, price, updatedAt }
-                    : product));
-                message.success('Đã cập nhật sản phẩm!');
-                setModalVisible(false);
-                return;
-            }
-
             const { companyId, ...productValues } = values;
             // ✨ Filter out empty/invalid variants (variants without color name)
             // Tự động tính lại combo.cost = variant.cost × combo.quantity khi save
@@ -679,19 +642,33 @@ export default function ProductsPage() {
                 isCombo: isCombo,
                 comboItems: isCombo && comboItems.length > 0 ? JSON.stringify(comboItems) : null,
             };
-            // Managers may maintain basic catalog information, but must never
-            // submit hidden inventory fields back to the backend unchanged.
-            const updatePayload = canViewInventoryStock
-                ? payload
-                : {
-                    name: payload.name,
-                    categoryId: payload.categoryId,
-                    price: payload.price,
-                    unit: payload.unit,
-                };
+            // Non-admin editors never see stock, so stock fields are not sent;
+            // the backend keeps the stored stock. Every save carries the loaded
+            // revision so a change from another machine is never overwritten.
+            const { stock: _stock, minStock: _minStock, maxStock: _maxStock, ...catalogPayload } = payload;
+            const revisionTime = editingProduct?.updatedAt ? new Date(editingProduct.updatedAt) : null;
+            const updatePayload = {
+                ...(canViewInventoryStock ? payload : catalogPayload),
+                ...(revisionTime && Number.isFinite(revisionTime.getTime())
+                    ? { expectedUpdatedAt: revisionTime.toISOString() }
+                    : {}),
+            };
 
             if (editingProduct) {
                 const result = await window.electronAPI.products.update(editingProduct.id, updatePayload);
+                if (!result.success && result.conflict) {
+                    Modal.confirm({
+                        title: 'Tải lại dữ liệu sản phẩm?',
+                        content: 'Sản phẩm đã được sửa từ máy khác hoặc không còn tồn tại. Tải lại sẽ bỏ phần chỉnh sửa chưa lưu.',
+                        okText: 'Tải lại danh sách',
+                        cancelText: 'Quay lại',
+                        onOk: async () => {
+                            setModalVisible(false);
+                            await loadProducts();
+                        },
+                    });
+                    return;
+                }
                 if (result.success) {
                     if (window.electronAPI.goodsCompanies?.setProductCompany) {
                         const companyResult = await window.electronAPI.goodsCompanies.setProductCompany({
@@ -704,21 +681,41 @@ export default function ProductsPage() {
                     } else {
                         message.warning('Sản phẩm đã lưu. Hãy tắt và mở lại ứng dụng để kích hoạt lưu liên kết công ty.');
                     }
-                    // Đồng bộ giá vốn combo số lượng trong bảng combos
+                    // Đồng bộ combo trong bảng combos: giá bán đã sửa, SKU, và khi
+                    // đổi "Số lượng" thì cập nhật luôn công thức trừ kho của combo.
+                    const originalComboQuantity = new Map<number, number>();
+                    try {
+                        const originalVariants = JSON.parse(editingProduct.variants || '[]');
+                        if (Array.isArray(originalVariants)) {
+                            originalVariants.forEach((ov: any) => {
+                                (Array.isArray(ov?.combos) ? ov.combos : []).forEach((oc: any) => {
+                                    if (oc?.id) originalComboQuantity.set(Number(oc.id), Number(oc.quantity));
+                                });
+                            });
+                        }
+                    } catch {
+                        // Không đọc được bản cũ: chỉ đồng bộ giá/SKU, giữ nguyên công thức.
+                    }
                     const comboUpdates: Promise<any>[] = [];
-                    if (canViewInventoryStock) validVariants.forEach(v => {
+                    validVariants.forEach((v, variantIndex) => {
                         if (Array.isArray(v.combos)) {
                             v.combos.forEach((c: any) => {
                                 if (c.id) {
-                                    const newCost = (v.cost || 0) * (c.quantity || 1);
-                                    const newPrice = (v.price || 0) * (c.quantity || 1);
+                                    const quantity = Number(c.quantity || 1);
+                                    const previousQuantity = originalComboQuantity.get(Number(c.id));
+                                    const quantityChanged = previousQuantity !== undefined
+                                        && Number.isInteger(quantity) && quantity > 0
+                                        && quantity !== previousQuantity;
                                     comboUpdates.push(
                                         window.electronAPI.combos.update(c.id, {
                                             sku: c.sku,
                                             name: c.name,
-                                            items: undefined, // giữ nguyên items trong DB
-                                            price: newPrice,
-                                            cost: newCost,
+                                            // Giữ nguyên công thức nếu số lượng không đổi.
+                                            items: quantityChanged
+                                                ? JSON.stringify([{ productId: editingProduct.id, variantIndex, quantity }])
+                                                : undefined,
+                                            price: Number(c.price ?? (v.price || 0) * quantity),
+                                            cost: (v.cost || 0) * quantity,
                                         })
                                     );
                                 }
@@ -734,9 +731,17 @@ export default function ProductsPage() {
                     void loadGoodsCompanies();
 
                     if (comboUpdates.length > 0) {
-                        void Promise.all(comboUpdates).catch(error => {
-                            console.error('Không thể đồng bộ một số combo:', error);
-                        });
+                        void Promise.all(comboUpdates)
+                            .then(results => {
+                                const failed = results.filter((r: any) => !r?.success);
+                                if (failed.length > 0) {
+                                    message.warning(`Sản phẩm đã lưu nhưng chưa đồng bộ được ${failed.length} combo: ${failed[0]?.error || 'lỗi không rõ'}`);
+                                }
+                            })
+                            .catch(error => {
+                                console.error('Không thể đồng bộ một số combo:', error);
+                                message.warning('Sản phẩm đã lưu nhưng chưa đồng bộ được combo.');
+                            });
                     }
 
                     // Log activity
@@ -1635,7 +1640,7 @@ export default function ProductsPage() {
                         </Form.Item>
 
                         <Form.Item label="Barcode" name="barcode">
-                            <Input placeholder="Mã vạch (nếu có)" disabled={isBasicProductEdit} />
+                            <Input placeholder="Mã vạch (nếu có)" />
                         </Form.Item>
                     </div>
 
@@ -1653,7 +1658,6 @@ export default function ProductsPage() {
                             <Button
                                 type="link"
                                 size="small"
-                                disabled={isBasicProductEdit}
                                 onClick={() => setCategoryModalVisible(true)}
                                 style={{ padding: 0, height: 'auto' }}
                             >
@@ -1673,37 +1677,25 @@ export default function ProductsPage() {
                     <Form.Item
                         label="Đơn vị tính"
                         name="unit"
-                        rules={isBasicProductEdit ? [{ required: true, whitespace: true, message: 'Vui lòng nhập đơn vị tính.' }] : undefined}
                     >
                         <Input placeholder="VD: Cái, Hộp, Kg..." />
                     </Form.Item>
 
-                    {isBasicProductEdit && variants.length > 0 && (
-                        <Form.Item label="Giá bán sản phẩm" name="price">
-                            <InputNumber<number>
-                                style={{ width: '100%' }}
-                                min={0}
-                                formatter={(value) => `${value}`.replace(/\B(?=(\d{3})+(?!\d))/g, ',')}
-                                parser={(value) => value ? Number(value.replace(/,/g, '')) : NaN}
-                            />
-                        </Form.Item>
-                    )}
 
                     <Form.Item
                         label={
                             <div style={{ display: 'flex', justifyContent: 'space-between', width: '100%' }}>
                                 <span>Công ty / thương hiệu hàng hóa</span>
-                                <Button type="link" size="small" disabled={isBasicProductEdit} onClick={() => setGoodsCompanyModalVisible(true)} style={{ padding: 0, height: 'auto' }}>
+                                <Button type="link" size="small" onClick={() => setGoodsCompanyModalVisible(true)} style={{ padding: 0, height: 'auto' }}>
                                     Quản lý
                                 </Button>
                             </div>
                         }
                         name="companyId"
-                        extra={isBasicProductEdit ? undefined : 'Gán một lần tại danh sách sản phẩm. Khi lập phiếu nhập, công ty sẽ tự điền theo SKU.'}
+                        extra={'Gán một lần tại danh sách sản phẩm. Khi lập phiếu nhập, công ty sẽ tự điền theo SKU.'}
                     >
                         <Select
                             placeholder="Chưa gán công ty"
-                            disabled={isBasicProductEdit}
                             allowClear
                             showSearch
                             optionFilterProp="label"
@@ -1719,12 +1711,11 @@ export default function ProductsPage() {
                                 <Form.Item
                                     label="Giá vốn"
                                     name="cost"
-                                    rules={isBasicProductEdit ? undefined : [{ required: true, message: 'Vui lòng nhập giá vốn!' }]}
+                                    rules={[{ required: true, message: 'Vui lòng nhập giá vốn!' }]}
                                 >
                                     <InputNumber
                                         style={{ width: '100%' }}
-                                        placeholder={isBasicProductEdit ? '—' : '0'}
-                                        disabled={isBasicProductEdit}
+                                        placeholder="0"
                                         formatter={(value) => `${value}`.replace(/\B(?=(\d{3})+(?!\d))/g, ',')}
                                         parser={(value) => value!.replace(/\$\s?|(,*)/g, '')}
                                     />
@@ -1737,7 +1728,7 @@ export default function ProductsPage() {
                                     <InputNumber<number>
                                         style={{ width: '100%' }}
                                         placeholder="0 (không bắt buộc)"
-                                        min={isBasicProductEdit ? 0 : undefined}
+                                        min={undefined}
                                         formatter={(value) => `${value}`.replace(/\B(?=(\d{3})+(?!\d))/g, ',')}
                                         parser={(value) => value ? Number(value.replace(/,/g, '')) : NaN}
                                     />
@@ -1756,28 +1747,27 @@ export default function ProductsPage() {
                                 >
                                     <InputNumber
                                         style={{ width: '100%' }}
-                                        placeholder={isBasicProductEdit ? '—' : '0'}
+                                        placeholder={canViewInventoryStock ? '0' : '—'}
                                         min={0}
-                                        disabled={!!editingProduct}
+                                        disabled={!!editingProduct || !canViewInventoryStock}
                                     />
                                 </Form.Item>
 
                                 <Form.Item label="Tồn kho tối thiểu" name="minStock">
-                                    <InputNumber style={{ width: '100%' }} placeholder={isBasicProductEdit ? '—' : '10'} min={0} disabled={isBasicProductEdit} />
+                                    <InputNumber style={{ width: '100%' }} placeholder={canViewInventoryStock ? '10' : '—'} min={0} disabled={!canViewInventoryStock} />
                                 </Form.Item>
                             </div>
                         </>
                     )}
 
                     {/* Variants Management Section */}
-                    <ConfigProvider componentDisabled={isBasicProductEdit || undefined}>
                     <div style={{ marginTop: 24, padding: 16, background: '#f5f5f5', borderRadius: 8 }}>
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
                             <div>
                                 <Title level={5} style={{ margin: 0 }}>🎨 Phân loại sản phẩm (Variants)</Title>
                                 {editingProduct && (
                                     <div style={{ fontSize: 12, color: '#ff4d4f', marginTop: 4 }}>
-                                        {isBasicProductEdit ? 'Chỉ xem phân loại' : '⚠️ Tồn kho chỉ được sửa qua trang Nhập kho hoặc Kiểm kho'}
+                                        ⚠️ Tồn kho chỉ được sửa qua trang Nhập kho hoặc Kiểm kho
                                     </div>
                                 )}
                             </div>
@@ -1802,7 +1792,7 @@ export default function ProductsPage() {
 
                         {variants.length === 0 ? (
                             <div style={{ textAlign: 'center', color: '#8c8c8c', padding: '20px 0' }}>
-                                {isBasicProductEdit ? 'Sản phẩm chưa có phân loại.' : 'Sản phẩm chưa có phân loại. Click "+ Thêm màu" để thêm.'}
+                                Sản phẩm chưa có phân loại. Click "+ Thêm màu" để thêm.
                             </div>
                         ) : (
                             <div className="products-variants-list" style={{ maxHeight: 350, overflowY: 'auto' }}>
@@ -1866,6 +1856,7 @@ export default function ProductsPage() {
                                             placeholder="Tồn kho"
                                             style={{ width: '100%' }}
                                             min={0}
+                                            disabled={!canViewInventoryStock}
                                             value={bulkStock || undefined}
                                             onChange={(value) => setBulkStock(value || 0)}
                                         />
@@ -1961,7 +1952,7 @@ export default function ProductsPage() {
                                                 min={0}
                                                 value={variant.stock}
                                                 // 🏷️ Chỉ disable nếu variant có flag isOriginal = true
-                                                disabled={isBasicProductEdit || !!variant.isOriginal}
+                                                disabled={!canViewInventoryStock || !!variant.isOriginal}
                                                 onChange={(value) => {
                                                     const newVariants = [...variants];
                                                     newVariants[index].stock = value || 0;
@@ -2113,7 +2104,6 @@ export default function ProductsPage() {
                             </div>
                         )}
                     </div>
-                    </ConfigProvider>
 
                     <Form.Item>
                         <Space style={{ width: '100%', justifyContent: 'flex-end' }}>
