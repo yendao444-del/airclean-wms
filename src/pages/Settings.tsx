@@ -58,6 +58,7 @@ import type { AttendanceApprovedNetwork, AttendanceDevice, AttendanceDeviceAcces
 const SystemLogsPage = lazy(() => import('./SystemLogs'));
 const PermissionsPage = lazy(() => import('./Permissions'));
 const TestingLab = lazy(() => import('./TestingLab'));
+const SupportBotSettings = lazy(() => import('../components/SupportBotSettings'));
 
 const { Text } = Typography;
 
@@ -1206,6 +1207,15 @@ const Settings = () => {
               children: (
                 <Suspense fallback={<div className="page-loading-center"><Spin size="large" /></div>}>
                   <SystemLogsPage />
+                </Suspense>
+              ),
+            },
+            {
+              key: 'support-bot',
+              label: <span><ApiOutlined /> Bot báo lỗi</span>,
+              children: (
+                <Suspense fallback={<div className="page-loading-center"><Spin size="large" /></div>}>
+                  <SupportBotSettings />
                 </Suspense>
               ),
             },

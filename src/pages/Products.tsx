@@ -49,6 +49,9 @@ export default function ProductsPage() {
     const { user } = useAuth();
     const { setHeaderExtra, clearHeaderExtra } = usePageHeader();
     const canViewInventoryStock = user?.role === 'admin';
+    // Combo trong form chỉ đáng tin khi vừa tải được từ bảng combo; nếu không,
+    // biến thể có thể còn bản combo cũ lưu trong JSON và không được gửi đi.
+    const comboTableLoadedRef = useRef(false);
     const [products, setProducts] = useState<Product[]>([]);
     const [categories, setCategories] = useState<Category[]>([]);
     const [goodsCompanies, setGoodsCompanies] = useState<GoodsCompany[]>([]);
@@ -128,6 +131,7 @@ export default function ProductsPage() {
             }
 
             // Attach combos to their parent products
+            comboTableLoadedRef.current = Boolean(combosResult.success && combosResult.data);
             if (combosResult.success && combosResult.data) {
                 console.log('🔍 DEBUG: Total combos from DB:', combosResult.data.length, combosResult.data);
 
@@ -222,7 +226,8 @@ export default function ProductsPage() {
                                         const comboPrice = combo.price || (parentVariant.price || 0) * (item.quantity || 1);
 
                                         // Nếu cost trong DB lệch với giá hiện tại → update DB ngầm
-                                        if (combo.cost !== expectedCost) {
+                                        // (chỉ admin; quản lý được cập nhật khi lưu sản phẩm)
+                                        if (canViewInventoryStock && combo.cost !== expectedCost) {
                                             window.electronAPI.combos.update(combo.id, {
                                                 sku: combo.sku,
                                                 name: combo.name,
@@ -647,11 +652,58 @@ export default function ProductsPage() {
             // revision so a change from another machine is never overwritten.
             const { stock: _stock, minStock: _minStock, maxStock: _maxStock, ...catalogPayload } = payload;
             const revisionTime = editingProduct?.updatedAt ? new Date(editingProduct.updatedAt) : null;
+            // Combo đã sửa (giá, SKU, tên, số lượng, hoặc giá vốn phân loại cha)
+            // được lưu cùng một lần với sản phẩm; combo không đổi thì không gửi.
+            const comboUpdates: Array<{ id: number; sku: string; name: string; price: number; quantity?: number }> = [];
+            if (editingProduct && comboTableLoadedRef.current) {
+                const originalCombos = new Map<number, any>();
+                const originalVariantCost = new Map<string, number>();
+                try {
+                    const originalVariants = JSON.parse(editingProduct.variants || '[]');
+                    if (Array.isArray(originalVariants)) {
+                        originalVariants.forEach((ov: any) => {
+                            if (ov?.sku) originalVariantCost.set(String(ov.sku), Number(ov.cost || 0));
+                            (Array.isArray(ov?.combos) ? ov.combos : []).forEach((oc: any) => {
+                                if (oc?.id) originalCombos.set(Number(oc.id), oc);
+                            });
+                        });
+                    }
+                } catch {
+                    // Không đọc được bản cũ: không gửi combo nào.
+                }
+                validVariants.forEach((v: any) => {
+                    (Array.isArray(v.combos) ? v.combos : []).forEach((c: any) => {
+                        const original = c?.id ? originalCombos.get(Number(c.id)) : undefined;
+                        if (!original) return;
+                        const quantity = Number(c.quantity || 1);
+                        const price = Number(c.price ?? (v.price || 0) * quantity);
+                        const quantityChanged = quantity !== Number(original.quantity);
+                        const variantCostChanged = originalVariantCost.has(String(v.sku))
+                            && originalVariantCost.get(String(v.sku)) !== Number(v.cost || 0);
+                        if (
+                            quantityChanged
+                            || variantCostChanged
+                            || String(c.sku || '') !== String(original.sku || '')
+                            || String(c.name || '') !== String(original.name || '')
+                            || price !== Number(original.price)
+                        ) {
+                            comboUpdates.push({
+                                id: Number(c.id),
+                                sku: String(c.sku || '').trim(),
+                                name: String(c.name || '').trim(),
+                                price,
+                                ...(quantityChanged ? { quantity } : {}),
+                            });
+                        }
+                    });
+                });
+            }
             const updatePayload = {
                 ...(canViewInventoryStock ? payload : catalogPayload),
                 ...(revisionTime && Number.isFinite(revisionTime.getTime())
                     ? { expectedUpdatedAt: revisionTime.toISOString() }
                     : {}),
+                ...(comboUpdates.length > 0 ? { comboUpdates } : {}),
             };
 
             if (editingProduct) {
@@ -681,47 +733,7 @@ export default function ProductsPage() {
                     } else {
                         message.warning('Sản phẩm đã lưu. Hãy tắt và mở lại ứng dụng để kích hoạt lưu liên kết công ty.');
                     }
-                    // Đồng bộ combo trong bảng combos: giá bán đã sửa, SKU, và khi
-                    // đổi "Số lượng" thì cập nhật luôn công thức trừ kho của combo.
-                    const originalComboQuantity = new Map<number, number>();
-                    try {
-                        const originalVariants = JSON.parse(editingProduct.variants || '[]');
-                        if (Array.isArray(originalVariants)) {
-                            originalVariants.forEach((ov: any) => {
-                                (Array.isArray(ov?.combos) ? ov.combos : []).forEach((oc: any) => {
-                                    if (oc?.id) originalComboQuantity.set(Number(oc.id), Number(oc.quantity));
-                                });
-                            });
-                        }
-                    } catch {
-                        // Không đọc được bản cũ: chỉ đồng bộ giá/SKU, giữ nguyên công thức.
-                    }
-                    const comboUpdates: Promise<any>[] = [];
-                    validVariants.forEach((v, variantIndex) => {
-                        if (Array.isArray(v.combos)) {
-                            v.combos.forEach((c: any) => {
-                                if (c.id) {
-                                    const quantity = Number(c.quantity || 1);
-                                    const previousQuantity = originalComboQuantity.get(Number(c.id));
-                                    const quantityChanged = previousQuantity !== undefined
-                                        && Number.isInteger(quantity) && quantity > 0
-                                        && quantity !== previousQuantity;
-                                    comboUpdates.push(
-                                        window.electronAPI.combos.update(c.id, {
-                                            sku: c.sku,
-                                            name: c.name,
-                                            // Giữ nguyên công thức nếu số lượng không đổi.
-                                            items: quantityChanged
-                                                ? JSON.stringify([{ productId: editingProduct.id, variantIndex, quantity }])
-                                                : undefined,
-                                            price: Number(c.price ?? (v.price || 0) * quantity),
-                                            cost: (v.cost || 0) * quantity,
-                                        })
-                                    );
-                                }
-                            });
-                        }
-                    });
+                    // Combo đã lưu chung trong cùng lần cập nhật sản phẩm ở backend.
                     message.success('Đã cập nhật sản phẩm!');
                     // The product is already saved. Close immediately; audit
                     // logging and combo-cost synchronization must never keep
@@ -729,20 +741,6 @@ export default function ProductsPage() {
                     setModalVisible(false);
                     void loadProducts();
                     void loadGoodsCompanies();
-
-                    if (comboUpdates.length > 0) {
-                        void Promise.all(comboUpdates)
-                            .then(results => {
-                                const failed = results.filter((r: any) => !r?.success);
-                                if (failed.length > 0) {
-                                    message.warning(`Sản phẩm đã lưu nhưng chưa đồng bộ được ${failed.length} combo: ${failed[0]?.error || 'lỗi không rõ'}`);
-                                }
-                            })
-                            .catch(error => {
-                                console.error('Không thể đồng bộ một số combo:', error);
-                                message.warning('Sản phẩm đã lưu nhưng chưa đồng bộ được combo.');
-                            });
-                    }
 
                     // Log activity
                     const changes: any = {};

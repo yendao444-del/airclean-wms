@@ -278,6 +278,25 @@ export interface ElectronAPI {
       data?: { sent: number; pending: number };
       error?: string;
     }>;
+    getBotConfig?: () => Promise<{
+      success: boolean;
+      data?: {
+        configured: boolean;
+        tokenMasked: string;
+        chatId: string;
+        updatedAt: string | null;
+        updatedBy: string;
+        envOverride: boolean;
+        pendingReports: number;
+      };
+      error?: string;
+    }>;
+    saveBotConfig?: (data: { token?: string; chatId: string }) => Promise<{
+      success: boolean;
+      data?: { sent: number; pending: number };
+      error?: string;
+    }>;
+    testBotConfig?: () => Promise<{ success: boolean; error?: string }>;
   };
   mobileScanTest: {
     start: () => Promise<{ success: boolean; url: string; token: string; address: string; secure: boolean }>;
@@ -334,7 +353,10 @@ export interface ElectronAPI {
     ) => Promise<{ success: boolean; data?: Product; error?: string }>;
     update: (
       id: number,
-      data: Partial<Product> & { expectedUpdatedAt?: string },
+      data: Partial<Product> & {
+        expectedUpdatedAt?: string;
+        comboUpdates?: Array<{ id: number; sku: string; name: string; price: number; quantity?: number }>;
+      },
     ) => Promise<{ success: boolean; data?: Product; error?: string; conflict?: boolean }>;
     delete: (id: number) => Promise<{ success: boolean; error?: string }>;
     getTopSelling?: (args?: {

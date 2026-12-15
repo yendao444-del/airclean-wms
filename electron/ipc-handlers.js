@@ -1229,13 +1229,93 @@ Content-Type: application/octet-stream
   });
 }
 
+// The BAOCAOLOI bot used by "Báo lỗi". An admin enters it once in Settings;
+// it is stored under its own AppConfig key, which is absent from
+// CONFIG_ACCESS, so the generic appConfig:get/set channels refuse it for
+// every role. Only the admin-only support:*BotConfig channels below touch it.
+const SUPPORT_TELEGRAM_CONFIG_KEY = "supportTelegramBotV1";
+const SUPPORT_TELEGRAM_TOKEN_PATTERN = /^\d{5,15}:[A-Za-z0-9_-]{30,80}$/;
+const SUPPORT_TELEGRAM_CHAT_PATTERN = /^(-?\d{3,20}|@[A-Za-z0-9_]{5,64})$/;
+
+async function readStoredSupportTelegramConfig() {
+  if (!prisma) return null;
+  try {
+    const record = await prisma.appConfig.findUnique({ where: { key: SUPPORT_TELEGRAM_CONFIG_KEY } });
+    if (!record?.value) return null;
+    const parsed = JSON.parse(record.value);
+    const token = String(parsed?.token || "").trim();
+    const chatId = String(parsed?.chatId || "").trim();
+    if (!token || !chatId) return null;
+    return { token, chatId, updatedAt: record.updatedAt, updatedBy: String(parsed?.updatedBy || "") };
+  } catch (error) {
+    console.warn("[SupportReport] Không đọc được cấu hình bot báo lỗi:", error?.message || error);
+    return null;
+  }
+}
+
+function maskSupportTelegramToken(token) {
+  const value = String(token || "");
+  const separator = value.indexOf(":");
+  if (separator <= 0) return value ? `••••${value.slice(-4)}` : "";
+  return `${value.slice(0, separator)}:••••${value.slice(-4)}`;
+}
+
 async function getSupportTelegramConfig() {
   // Support reports always use the dedicated BAOCAOLOI bot. Do not read the
   // admin-editable Telegram settings here: those belong to other workflows
   // and must never redirect screenshots/videos to another chat.
-  const token = String(config.DBY_TELEGRAM_BOT_TOKEN || "").trim();
-  const chatId = String(config.DBY_TELEGRAM_CHAT_ID || "").trim();
-  return { token, chatId };
+  // A machine's own environment variables win; otherwise use the bot the
+  // admin saved in Settings, shared by every machine.
+  const envToken = String(config.DBY_TELEGRAM_BOT_TOKEN || "").trim();
+  const envChatId = String(config.DBY_TELEGRAM_CHAT_ID || "").trim();
+  if (envToken && envChatId) return { token: envToken, chatId: envChatId, source: "env" };
+  const stored = await readStoredSupportTelegramConfig();
+  if (stored) return { token: stored.token, chatId: stored.chatId, source: "settings" };
+  return { token: "", chatId: "", source: null };
+}
+
+function sendSupportTelegramText(text, telegramConfig) {
+  return new Promise((resolve) => {
+    const { token, chatId } = telegramConfig || {};
+    if (!token || !chatId) {
+      resolve({ success: false, error: "Chưa cấu hình bot báo lỗi" });
+      return;
+    }
+    const postData = JSON.stringify({ chat_id: chatId, text });
+    const req = https.request(
+      {
+        hostname: "api.telegram.org",
+        path: `/bot${token}/sendMessage`,
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(postData) },
+        timeout: 15000,
+      },
+      (res) => {
+        let body = "";
+        res.on("data", (chunk) => (body += chunk));
+        res.on("end", () => {
+          let description = "";
+          try {
+            description = String(JSON.parse(body)?.description || "");
+          } catch {
+            description = "";
+          }
+          resolve(
+            res.statusCode === 200
+              ? { success: true }
+              : { success: false, error: description || `HTTP ${res.statusCode}` },
+          );
+        });
+      },
+    );
+    req.on("error", (error) => resolve({ success: false, error: error.message }));
+    req.on("timeout", () => {
+      req.destroy();
+      resolve({ success: false, error: "Hết thời gian chờ Telegram" });
+    });
+    req.write(postData);
+    req.end();
+  });
 }
 
 function sendTelegramPhoto(buffer, fileName, caption, telegramConfig) {
@@ -1417,6 +1497,12 @@ async function deliverSupportReport(payload) {
 }
 
 async function flushSupportReportQueue() {
+  // Without a bot every attempt fails; skip so queued reports do not pile up
+  // retry back-off and are sent promptly once the admin saves the bot.
+  const telegramConfig = await getSupportTelegramConfig();
+  if (!telegramConfig.token || !telegramConfig.chatId) {
+    return { sent: 0, pending: supportReportQueue.count(), notConfigured: true };
+  }
   const pending = supportReportQueue.dequeueReady();
   let sent = 0;
   for (const item of pending) {
@@ -1504,7 +1590,7 @@ ipcMain.handle("support:reportIssue", async (event, payload = {}) => {
       return {
         success: true,
         data: { reportId, queued: true, queueId: queuedFile, notConfigured: true },
-        warning: `CHƯA GỬI ĐƯỢC báo lỗi ${reportId}: máy này chưa cấu hình bot Telegram báo lỗi (DBY_TELEGRAM_BOT_TOKEN, DBY_TELEGRAM_CHAT_ID). Báo cáo đã lưu trên máy và sẽ tự gửi khi admin cấu hình xong.`,
+        warning: `CHƯA GỬI ĐƯỢC báo lỗi ${reportId}: chưa cấu hình bot Telegram báo lỗi. Admin vào Cài đặt > Quản trị > Bot báo lỗi để nhập. Báo cáo đã lưu trên máy và sẽ tự gửi khi cấu hình xong.`,
       };
     }
     await flushSupportReportQueue();
@@ -1529,6 +1615,98 @@ ipcMain.handle("support:syncQueue", async () => {
     return { success: true, data: await flushSupportReportQueue() };
   }
   catch (error) { return { success: false, error: error?.message || "Không thể đồng bộ báo lỗi" }; }
+});
+
+// Admin-only: the token itself is never returned, only a masked form.
+ipcMain.handle("support:getBotConfig", async () => {
+  try {
+    requireRole("admin");
+    const stored = await readStoredSupportTelegramConfig();
+    const envOverride = Boolean(
+      String(config.DBY_TELEGRAM_BOT_TOKEN || "").trim() && String(config.DBY_TELEGRAM_CHAT_ID || "").trim(),
+    );
+    return {
+      success: true,
+      data: {
+        configured: Boolean(stored),
+        tokenMasked: stored ? maskSupportTelegramToken(stored.token) : "",
+        chatId: stored?.chatId || "",
+        updatedAt: stored?.updatedAt ? new Date(stored.updatedAt).toISOString() : null,
+        updatedBy: stored?.updatedBy || "",
+        envOverride,
+        pendingReports: supportReportQueue.count(),
+      },
+    };
+  } catch (error) {
+    return { success: false, error: error?.message || "Không đọc được cấu hình bot báo lỗi" };
+  }
+});
+
+ipcMain.handle("support:saveBotConfig", async (event, input) => {
+  try {
+    requireRole("admin");
+    if (!prisma) throw new Error("Database chưa sẵn sàng.");
+    const stored = await readStoredSupportTelegramConfig();
+    const token = String(input?.token || "").trim() || stored?.token || "";
+    const chatId = String(input?.chatId || "").trim();
+    if (!SUPPORT_TELEGRAM_TOKEN_PATTERN.test(token)) {
+      throw new Error("Token bot không đúng định dạng (dạng 123456789:AA...).");
+    }
+    if (!SUPPORT_TELEGRAM_CHAT_PATTERN.test(chatId)) {
+      throw new Error("Chat ID không đúng định dạng (ví dụ -1001234567890).");
+    }
+    // Prove the bot can post to the chat before saving it for every machine.
+    const probe = await sendSupportTelegramText(
+      `✅ Bot báo lỗi DBY POS đã được cấu hình bởi ${currentSession?.username || "admin"}.`,
+      { token, chatId },
+    );
+    if (!probe.success) {
+      return { success: false, error: `Telegram từ chối (${probe.error}). Chưa lưu cấu hình.` };
+    }
+    const value = JSON.stringify({
+      token,
+      chatId,
+      updatedBy: currentSession?.username || "",
+      updatedAt: new Date().toISOString(),
+    });
+    await prisma.appConfig.upsert({
+      where: { key: SUPPORT_TELEGRAM_CONFIG_KEY },
+      create: { key: SUPPORT_TELEGRAM_CONFIG_KEY, value },
+      update: { value },
+    });
+    void logActivity({
+      module: "settings",
+      action: "UPDATE",
+      description: "Cập nhật bot Telegram báo lỗi",
+      recordName: "Bot báo lỗi",
+      changes: { chatId, token: maskSupportTelegramToken(token) },
+      severity: "WARNING",
+    });
+    const flush = await flushSupportReportQueue().catch(() => null);
+    return {
+      success: true,
+      data: { sent: flush?.sent || 0, pending: flush?.pending ?? supportReportQueue.count() },
+    };
+  } catch (error) {
+    return { success: false, error: error?.message || "Không lưu được cấu hình bot báo lỗi" };
+  }
+});
+
+ipcMain.handle("support:testBotConfig", async () => {
+  try {
+    requireRole("admin");
+    const telegramConfig = await getSupportTelegramConfig();
+    if (!telegramConfig.token || !telegramConfig.chatId) {
+      return { success: false, error: "Chưa cấu hình bot báo lỗi." };
+    }
+    const result = await sendSupportTelegramText(
+      `🔔 Kiểm tra bot báo lỗi DBY POS (${telegramConfig.source === "env" ? "biến môi trường máy này" : "cấu hình chung"}).`,
+      telegramConfig,
+    );
+    return result.success ? { success: true } : { success: false, error: `Telegram từ chối (${result.error}).` };
+  } catch (error) {
+    return { success: false, error: error?.message || "Không gửi thử được" };
+  }
 });
 
 // Gửi tin nhắn text qua Telegram
@@ -4420,6 +4598,7 @@ ipcMain.handle("products:update", async (event, id, data) => {
   const actor = currentSession;
   const conflictMessage = "Sản phẩm đã được cập nhật từ máy khác hoặc không còn tồn tại. Vui lòng tải lại danh sách rồi sửa lại.";
   let usesRevision = false;
+  let comboSkuConflictPossible = false;
   try {
     requireReceivingOperatorRole("admin", "manager");
     if (!prisma) throw new Error("Prisma not available");
@@ -4533,12 +4712,54 @@ ipcMain.handle("products:update", async (event, id, data) => {
         ),
       }),
     };
-    const product = await prisma.product.update({
-      where: revision ? { id, updatedAt: revision } : { id },
-      data: updateData,
-      include: { category: true },
-    });
+    // Combos edited in this form are saved in the same transaction as the
+    // product, so the save is all-or-nothing and needs no separate
+    // combos:update permission. Only single-component combos of this product
+    // are accepted; mixed combos stay on the Combo Products page.
+    const finalVariants = parseJsonArray(
+      protectedVariants !== undefined ? protectedVariants : existingProduct.variants,
+    );
+    const comboPlans = await planProductComboUpdates(Number(id), data.comboUpdates, finalVariants);
+    comboSkuConflictPossible = comboPlans.some((plan) => plan.data.sku !== plan.before.sku);
+    const updateWhere = revision ? { id, updatedAt: revision } : { id };
+    let product;
+    let updatedCombos = [];
+    if (comboPlans.length > 0) {
+      ({ product, updatedCombos } = await prisma.$transaction(async (tx) => {
+        await lockGlobalInventoryMutation(tx);
+        const savedProduct = await tx.product.update({
+          where: updateWhere,
+          data: updateData,
+          include: { category: true },
+        });
+        const savedCombos = [];
+        for (const plan of comboPlans) {
+          savedCombos.push(await tx.comboProduct.update({ where: { id: plan.id }, data: plan.data }));
+        }
+        return { product: savedProduct, updatedCombos: savedCombos };
+      }, { timeout: 30000, maxWait: 10000 }));
+    } else {
+      product = await prisma.product.update({
+        where: updateWhere,
+        data: updateData,
+        include: { category: true },
+      });
+    }
     console.log(`✅ Updated product: ${product.name}`);
+    for (const combo of updatedCombos) {
+      const plan = comboPlans.find((item) => item.id === combo.id);
+      void logActivity({
+        module: "combos",
+        action: "UPDATE",
+        recordId: combo.id,
+        recordName: combo.name,
+        description: `Updated combo ${combo.sku} from product edit "${product.name}"`,
+        changes: { before: plan?.before, after: combo, actor: actor?.username },
+        severity: "WARNING",
+        userName: actor?.username || "Admin",
+        userId: actor?.id,
+      });
+    }
     void logActivity({
       module: "products",
       action: "UPDATE",
@@ -4562,6 +4783,12 @@ ipcMain.handle("products:update", async (event, id, data) => {
 
     if (error.code === "P2002") {
       const field = error.meta?.target?.[0] || "unknown";
+      if (field === "sku" && comboSkuConflictPossible) {
+        return {
+          success: false,
+          error: "Mã SKU combo hoặc sản phẩm đã tồn tại. Vui lòng kiểm tra lại SKU combo vừa sửa. Không có dữ liệu nào bị thay đổi.",
+        };
+      }
       if (field === "sku") {
         return {
           success: false,
@@ -23379,6 +23606,75 @@ async function validateComboItems(rawItems) {
   });
   if (!Number.isFinite(calculatedCost)) throw new Error("Invalid combo cost.");
   return { items: canonicalItems, cost: calculatedCost };
+}
+
+// Combos edited inside "Sửa sản phẩm". Each must be a single-component combo
+// of this product; its component stays on the same variant, takes that
+// variant's current SKU and cost, and only the quantity may change.
+async function planProductComboUpdates(productId, rawUpdates, finalVariants) {
+  if (rawUpdates === undefined || rawUpdates === null) return [];
+  if (!Array.isArray(rawUpdates)) throw new Error("Dữ liệu combo không hợp lệ.");
+  if (rawUpdates.length === 0) return [];
+  if (rawUpdates.length > 500) throw new Error("Quá nhiều combo trong một lần lưu.");
+  const ids = rawUpdates.map((update) => Number(update?.id));
+  if (ids.some((comboId) => !Number.isInteger(comboId) || comboId <= 0)) {
+    throw new Error("Mã combo không hợp lệ.");
+  }
+  if (new Set(ids).size !== ids.length) throw new Error("Một combo bị gửi trùng.");
+  const combos = await prisma.comboProduct.findMany({ where: { id: { in: ids } } });
+  const comboById = new Map(combos.map((combo) => [combo.id, combo]));
+  const nextSkus = new Set();
+  return rawUpdates.map((update) => {
+    const comboId = Number(update.id);
+    const before = comboById.get(comboId);
+    if (!before) throw new Error(`Không tìm thấy combo #${comboId}. Vui lòng tải lại danh sách.`);
+    let items;
+    try {
+      items = parseComboItems(before.items);
+    } catch {
+      throw new Error(`Combo ${before.sku} có cấu phần không hợp lệ. Sửa tại trang Combo Products.`);
+    }
+    const component = items[0];
+    if (items.length !== 1 || Number(component?.productId) !== productId) {
+      throw new Error(`Combo ${before.sku} không thuộc riêng sản phẩm này. Sửa tại trang Combo Products.`);
+    }
+    const variantIndex =
+      component.variantIndex === undefined || component.variantIndex === null || component.variantIndex === ""
+        ? null
+        : Number(component.variantIndex);
+    const variant = variantIndex === null ? null : finalVariants[variantIndex];
+    if (variantIndex === null || !Number.isInteger(variantIndex) || !variant?.sku) {
+      throw new Error(`Không tìm thấy phân loại của combo ${before.sku}. Sửa tại trang Combo Products.`);
+    }
+    const quantity =
+      update.quantity === undefined || update.quantity === null
+        ? Number(component.quantity)
+        : Number(update.quantity);
+    if (!Number.isInteger(quantity) || quantity <= 0 || quantity > 100000) {
+      throw new Error(`Số lượng combo ${before.sku} phải là số nguyên dương.`);
+    }
+    const sku = String(update.sku ?? before.sku).trim();
+    const name = String(update.name ?? before.name).trim();
+    const price = update.price === undefined || update.price === null ? Number(before.price) : Number(update.price);
+    if (!sku || !name || !Number.isFinite(price) || price < 0) {
+      throw new Error(`Thông tin combo ${before.sku} không hợp lệ.`);
+    }
+    if (nextSkus.has(sku)) throw new Error(`SKU combo ${sku} bị trùng.`);
+    nextSkus.add(sku);
+    const unitCost = variant.cost === undefined || variant.cost === null || variant.cost === "" ? NaN : Number(variant.cost);
+    const cost = Number.isFinite(unitCost) && unitCost >= 0 ? unitCost * quantity : Number(before.cost || 0);
+    return {
+      id: comboId,
+      before,
+      data: {
+        sku,
+        name,
+        price,
+        cost,
+        items: JSON.stringify([{ productId, variantIndex, sku: String(variant.sku), quantity }]),
+      },
+    };
+  });
 }
 
 // Payroll needs components only, without inventory and cost calculations.

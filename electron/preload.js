@@ -77,6 +77,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
         getDesktopSource: () => ipcRenderer.invoke('support:getDesktopSource'),
         reportIssue: (data) => ipcRenderer.invoke('support:reportIssue', data),
         syncQueue: () => ipcRenderer.invoke('support:syncQueue'),
+        getBotConfig: () => ipcRenderer.invoke('support:getBotConfig'),
+        saveBotConfig: (data) => ipcRenderer.invoke('support:saveBotConfig', data),
+        testBotConfig: () => ipcRenderer.invoke('support:testBotConfig'),
     },
     mobileScanTest: {
         start: () => rawInvoke('mobileScan:start'),
