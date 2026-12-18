@@ -25502,6 +25502,7 @@ ipcMain.handle("ecommerceExports:create", async (event, data) => {
           });
 
           if (isCompleted) {
+            assertMarketplaceLineQuantities(resolvedItems, data.orderNumber || data.ecommerceExportCode);
             await batchStockUpdate(
               tx,
               resolvedItems
@@ -25725,16 +25726,33 @@ async function loadExistingTmdtSkus(tx, items) {
   return existingSkus;
 }
 
+// Real marketplace lines never exceed a few dozen units (history max: 30).
+// A larger value means a shifted export row (the price landed in "Số lượng"),
+// which once deducted 520.000 units at pickup and inflated packing payroll.
+// Keep in step with src/lib/marketplaceQuantityGuard.ts.
+const MAX_MARKETPLACE_LINE_QUANTITY = 1000;
+
+function assertMarketplaceLineQuantities(items, refCode) {
+  for (const item of items || []) {
+    if (Number(item?.quantity) > MAX_MARKETPLACE_LINE_QUANTITY) {
+      throw new Error(
+        `Số lượng ${item.quantity} của SKU ${item?.variantSku || "không xác định"} trong đơn ${refCode || ""} bất thường (vượt ${MAX_MARKETPLACE_LINE_QUANTITY}). Không trừ kho; kiểm tra lại file sàn có bị lệch cột.`,
+      );
+    }
+  }
+}
+
 function assertTmdtSnapshotItemsValid(items, refCode) {
   if (!Array.isArray(items) || items.length === 0 || items.length > 500) {
     throw new Error(`Danh sách sản phẩm của ${refCode || "đơn"} không hợp lệ.`);
   }
   assertTmdtItemsHaveSku(items, refCode);
+  assertMarketplaceLineQuantities(items, refCode);
   for (const item of items) {
     const quantity = Number(item?.quantity);
     const unitPrice = Number(item?.unitPrice || 0);
     const total = Number(item?.total || 0);
-    if (!Number.isInteger(quantity) || quantity <= 0 || quantity > 1_000_000) {
+    if (!Number.isInteger(quantity) || quantity <= 0) {
       throw new Error(
         `Số lượng không hợp lệ cho SKU ${item?.variantSku || "không xác định"} của ${refCode || "đơn"}.`,
       );
@@ -26114,6 +26132,10 @@ async function applyEcommerceExportUpdateInTx(tx, id, data, { snapshotPickup = f
           : oldItemsStrFinal;
         if (data.status === "completed") {
           const newItems = JSON.parse(newItemsStrFinal);
+          assertMarketplaceLineQuantities(
+            newItems,
+            data.orderNumber || data.ecommerceExportCode || oldRecord.orderNumber || oldRecord.ecommerceExportCode,
+          );
           await batchStockUpdate(
             tx,
             newItems
@@ -26985,6 +27007,7 @@ ipcMain.handle("ecommerceExports:importSnapshot", async (event, payload = {}) =>
 
           if (!inventoryEvidence) {
             const items = JSON.parse(record.items || "[]");
+            assertMarketplaceLineQuantities(items, record.orderNumber);
             await batchStockUpdate(
               tx,
               items
@@ -27278,6 +27301,7 @@ ipcMain.handle("ecommerceExports:bulkCreate", async (event, records) => {
             const skuChanges = [];
             for (const data of completedRecords) {
               const itemsList = JSON.parse(data.items || "[]");
+              assertMarketplaceLineQuantities(itemsList, data.orderNumber || data.ecommerceExportCode);
               for (const item of itemsList) {
                 if (item.variantSku) {
                   skuChanges.push({

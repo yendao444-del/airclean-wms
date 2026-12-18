@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { useAuth } from '../contexts/AuthContext';
 import { useCurrentUser } from '../lib/hooks/useCurrentUser';
+import { abnormalQuantityMessage, findAbnormalQuantityItem } from '../lib/marketplaceQuantityGuard';
 import { usePageHeader } from '../contexts/PageHeaderContext';
 import {
     Card,
@@ -2120,6 +2121,8 @@ Thời gian: ${currentTime}`;
                     if (validItems.some((entry: any) => !Number.isInteger(entry.item?.quantity) || entry.item.quantity <= 0)) {
                         invalidOrders.push(`${orderId}: số lượng sản phẩm không hợp lệ`);
                     }
+                    const abnormalItem = findAbnormalQuantityItem(validItems);
+                    if (abnormalItem) invalidOrders.push(abnormalQuantityMessage(orderId, abnormalItem));
                 });
                 if (jsonData.length > 0 && orderMap.size === 0 && invalidOrders.length === 0 && !isEmptyTikTokSnapshot) {
                     throw new Error('File không có đơn hàng hợp lệ sau khi bỏ qua các dòng quà tặng/mô tả.');
@@ -2517,6 +2520,8 @@ Thời gian: ${currentTime}`;
                         if (validItems.some((entry: any) => !Number.isInteger(entry.item?.quantity) || entry.item.quantity <= 0)) {
                             invalidOrders.push(`${orderId}: số lượng sản phẩm không hợp lệ`);
                         }
+                        const abnormalItem = findAbnormalQuantityItem(validItems);
+                        if (abnormalItem) invalidOrders.push(abnormalQuantityMessage(orderId, abnormalItem));
                     });
                     if (jsonData.length > 0 && orderMap.size === 0 && invalidOrders.length === 0 && !isEmptyTikTokSnapshot) {
                         throw new Error('File không có đơn hàng hợp lệ sau khi bỏ qua các dòng quà tặng/mô tả.');
