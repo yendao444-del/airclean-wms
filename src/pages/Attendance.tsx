@@ -1,5 +1,6 @@
 import { useState, useMemo, useCallback, useRef, useEffect, useTransition, forwardRef, useImperativeHandle, cloneElement, isValidElement } from 'react';
 import AttendancePackingChart from '../components/AttendancePackingChart';
+import PayrollIncomeSettingsPanel, { type PayrollIncomeAccount } from '../components/PayrollIncomeSettingsPanel';
 import { fineBulkSelectionKey, fineBulkDeleteItem, applyBulkFineDeletions } from '../lib/attendanceFineBulkDelete';
 import { groupPayslipFines } from '../lib/payslipFineGroups';
 import { accruedBonusItems, summarizeBonusItems } from '../lib/payrollBonusBreakdown';
@@ -11,7 +12,7 @@ import { Medal } from '@phosphor-icons/react';
 import { useCurrentUser } from '../lib/hooks/useCurrentUser';
 import { useAuth } from '../contexts/AuthContext';
 import { usePageHeader } from '../contexts/PageHeaderContext';
-import type { PayslipConfirmation, AttendanceRewardSummary } from '../types/electron';
+import type { PayslipConfirmation, AttendanceRewardSummary, PayrollIncomeSettings } from '../types/electron';
 import {
     VAT_FIRST_FINE_AFTER_DAYS,
     VAT_FINE_POLICY_EFFECTIVE_AT,
@@ -954,12 +955,29 @@ interface PayrollOverride {
     // Cài đặt người nhận cũ — không còn áp dụng, chỉ giữ để đọc dữ liệu cũ.
     salesBonusEligible?: boolean;
     packingIncomeEligible?: boolean;
+    incomeRecipients?: { packing?: boolean; sales?: boolean };
     bonusDecisions?: BonusDecisionMap; // Trả / Tạm giữ / Trừ từng khoản thưởng của tháng
     extraShifts?: number;   // Thêm ca thủ công (cộng vào số ca điểm danh)
     extraAdjust?: number;   // Điều chỉnh tiền thêm (+/-)
     adjustNote?: string;    // Ghi chú điều chỉnh
     updatedAt?: string;     // Thời gian sửa
     updatedBy?: string;     // Admin nào sửa
+}
+
+function applyPayrollIncomeSettings(overrides: Record<string, PayrollOverride>, settings: PayrollIncomeSettings) {
+    const next = { ...overrides };
+    for (const employee of settings.employees) {
+        const key = `${employee.id}_${settings.periodKey}`;
+        const current = overrides[key];
+        const packingEnabled = current?.incomeRecipients?.packing !== false;
+        const salesEnabled = employee.type === 'Official' && current?.incomeRecipients?.sales !== false;
+        if (employee.packing === packingEnabled && employee.sales === salesEnabled) continue;
+        const incomeRecipients = employee.type === 'Official'
+            ? { packing: employee.packing, sales: employee.sales }
+            : { packing: employee.packing };
+        next[key] = { ...current, incomeRecipients };
+    }
+    return next;
 }
 
 const normalizeAttendanceText = (value?: string | null) =>
@@ -1006,6 +1024,15 @@ const findExactPayrollAccount = (accounts: any[], employee: { username?: string;
         ? accounts.filter(account => normalizeAttendanceText(account?.fullName || '') === employeeName)
         : [];
     return exactNameMatches.length === 1 ? exactNameMatches[0] : null;
+};
+
+const isPayrollIncomeRecipientVisible = (accounts: PayrollIncomeAccount[], employee: { username?: string; name?: string }, period: string) => {
+    const account: PayrollIncomeAccount | null = findExactPayrollAccount(accounts, employee);
+    if (account?.employmentStatus === 'resigned') {
+        const end = account.resignationDate || '';
+        return /^\d{4}-\d{2}-\d{2}$/.test(end) && end > `${period}-01`;
+    }
+    return !account?.archived && account?.isActive !== false;
 };
 
 const findEmployeeForAttendanceLog = (
@@ -1795,7 +1822,7 @@ function calculatePayroll(
         const packTotalUnits = packingAggregate?.units || 0;
         const packBreakdown = packingAggregate?.breakdown || {};
 
-        const autoPackIncome = calculatedPackIncome;
+        const autoPackIncome = ov?.incomeRecipients?.packing === false ? 0 : calculatedPackIncome;
 
         const isAccruedDuringEmployment = (record: { date?: string; attendanceDate?: string }) => {
             const date = dayjs(finePeriodDate(record) || '');
@@ -1808,12 +1835,13 @@ function calculatePayroll(
         // Keep in step with accruedBonusItems, which lists these same records in the overview.
         const empBonusRecords = bonusesData.filter(b => b.empId === emp.id && isAccruedDuringEmployment(b));
         const grossSalesBonus = emp.type === 'Official'
+            && ov?.incomeRecipients?.sales !== false
             && (!employmentEnd || employmentEnd.isAfter(dayjs(`${yearNum}-${monthNum}-${daysInPayrollMonth}`), 'day'))
             ? Math.max(0, Math.round(salesBonusAmount))
             : 0;
         // Admin Trả / Tạm giữ / Trừ decisions per bonus line (made before lock).
         const bonusDecision = applyBonusDecisions([
-            { key: PACKING_LINE_KEY, label: 'Lương năng suất (Đóng gói)', amount: calculatedPackIncome },
+            { key: PACKING_LINE_KEY, label: 'Lương năng suất (Đóng gói)', amount: autoPackIncome },
             { key: SALES_LINE_KEY, label: 'Thưởng doanh số', amount: grossSalesBonus },
             ...empBonusRecords.map(b => ({ key: bonusRecordLineKey(b.id), label: b.type || 'Thưởng', amount: b.amount })),
         ], ov?.bonusDecisions);
@@ -6765,7 +6793,11 @@ export default function Attendance() {
         if (rows.length) { writePayrollViewCache(payrollViewCacheKey, rows); setCachedPayrollData(rows); setCachedPayrollSavedAt(Date.now()); }
     }, [activeTab, currentUser, isAdmin, isPayrollDataReady, payrollData, payrollViewCacheKey, user?.fullName, user?.username]);
 
-    function buildPayrollDataFromPackingLogs(orderLogs: PackingOrderLog[], bonusSummary: SalesBonusSummary = activeSalesBonusSummary) {
+    function buildPayrollDataFromPackingLogs(
+        orderLogs: PackingOrderLog[],
+        bonusSummary: SalesBonusSummary = activeSalesBonusSummary,
+        overrides = payrollOverrides,
+    ) {
         const freshOverviewPackingLogs = orderLogs.filter(o => inOverviewRange(o.timestamp));
         const freshTotalUnits = freshOverviewPackingLogs.reduce((sum, order) => sum + calcPacksFromItems(order.items, order.timestamp), 0);
         const freshWeeklyBonuses = buildPackingWeeklyResults(orderLogs, employees, packingRewardNow, employmentEndDates)
@@ -6786,7 +6818,7 @@ export default function Attendance() {
             freshOverviewPackingLogs,
             packingCommission,
             employmentEndDates,
-            payrollOverrides,
+            overrides,
             overviewAttendanceReady,
             bonusSummary.bonusAmount
         );
@@ -7396,7 +7428,7 @@ const openConfigModal = () => {
         });
         setPackingSaleDatesInput(formatPackingSaleDates(saleCommission.saleDates?.length ? saleCommission.saleDates : PACKING_SALE_DATES));
         setScheduleEffectiveDate(dayjs().startOf('day'));
-        setActiveConfigTab(activeTab === 'packaging' ? 'packing' : 'rules');
+        setActiveConfigTab(activeTab === 'packaging' ? 'packing' : isCurrentPeriodLocked ? 'income' : 'rules');
         setSelectedPackingSkus([]);
         setPackingConfigView('unassigned');
         setPackingSkuSearch('');
@@ -8364,7 +8396,7 @@ const openConfigModal = () => {
             onOk: async () => {
                 try {
                     const api = (window as any).electronAPI;
-                    if (!api?.attendance?.updatePayrollLock) {
+                    if (!api?.attendance?.updatePayrollLock || !api.attendance.getPayrollIncomeSettings) {
                         throw new Error('Ứng dụng chưa có API khóa bảng lương an toàn. Vui lòng khởi động lại app.');
                     }
                     const lockSince = getPackingLoadStart(overviewDateRange[0]).startOf('day').valueOf();
@@ -8374,15 +8406,22 @@ const openConfigModal = () => {
                     // sessions.  Reuse it for the frozen payroll snapshot;
                     // only cold-cache sessions need another Supabase read.
                     const cachedDetailPacking = packingOrderCacheRef.current.get(lockPackingKey);
-                    const [freshPackingLogs, freshSalesBonusSummary] = await Promise.all([
+                    const periodKey = overviewDateRange[0].format('YYYY-MM');
+                    const [freshPackingLogs, freshSalesBonusSummary, incomeResult] = await Promise.all([
                         cachedDetailPacking
                             ? Promise.resolve(cachedDetailPacking)
                             : loadPackingOrders(getPackingLoadStart(overviewDateRange[0]).toISOString(), { strict: true, range: overviewDateRange }),
                         loadSalesBonusSummary(overviewDateRange, { force: true }),
+                        api.attendance.getPayrollIncomeSettings({ periodKey }),
                     ]);
+                    if (!incomeResult?.success || incomeResult.data?.periodKey !== periodKey || incomeResult.data.locked) {
+                        throw new Error(incomeResult?.error || 'Không xác nhận được cài đặt doanh số của kỳ lương.');
+                    }
+                    const incomeSettings: PayrollIncomeSettings = incomeResult.data;
+                    const freshOverrides = applyPayrollIncomeSettings(payrollOverrides, incomeSettings);
                     const freshOverviewPackingLogs = freshPackingLogs.filter(o => inOverviewRange(o.timestamp));
                     const snapshottedPackingLogs = freshOverviewPackingLogs.map(order => snapshotPackingOrder(order, packingCommission));
-                    const freshPayrollRows = buildPayrollDataFromPackingLogs(freshPackingLogs, freshSalesBonusSummary);
+                    const freshPayrollRows = buildPayrollDataFromPackingLogs(freshPackingLogs, freshSalesBonusSummary, freshOverrides);
                     const freshWeeklyBonuses = buildPackingWeeklyResults(freshPackingLogs, employees, packingRewardNow, employmentEndDates)
                         .map(result => packingWeeklyResultToBonus(result, employmentEndDates))
                         .filter((bonus): bonus is BonusRecord => Boolean(bonus) && inOverviewRange(bonus.date));
@@ -8410,7 +8449,9 @@ const openConfigModal = () => {
                             },
                         },
                     };
-                    const result = await api.attendance.updatePayrollLock({ action: 'lock', lock: newLock });
+                    const result = await api.attendance.updatePayrollLock({
+                        action: 'lock', lock: newLock, expectedIncomeRecipientsRevision: incomeSettings.revision,
+                    });
                     if (!result?.success || !Array.isArray(result.data?.lockedPeriods)) {
                         throw new Error(result?.error || 'Không thể lưu snapshot kỳ lương. Kỳ chưa được khóa.');
                     }
@@ -8428,6 +8469,7 @@ const openConfigModal = () => {
                         );
                     }
                     setLockedPeriods(nextLockedPeriods);
+                    setPayrollOverrides(previous => applyPayrollIncomeSettings(previous, incomeSettings));
                     if (latestSnapshotRef.current) {
                         latestSnapshotRef.current = { ...(latestSnapshotRef.current as Record<string, any>), lockedPeriods: nextLockedPeriods };
                     }
@@ -9557,7 +9599,9 @@ const openConfigModal = () => {
             || employees.find(item => matchesCurrentUserPayrollRow(item))
             || employees[0];
         const isOfficial = employee?.type === 'Official';
+        const salesDisabled = payrollOverrides[`${employee?.id}_${overviewDateRange[0].format('YYYY-MM')}`]?.incomeRecipients?.sales === false;
         const isEligible = Boolean(isOfficial
+            && !salesDisabled
             && (!employmentEndDates[normalizeAttendanceText(employee?.username)]
                 || dayjs(employmentEndDates[normalizeAttendanceText(employee?.username)]).isAfter(overviewDateRange[0].endOf('month'), 'day')));
         const employeeBonus = isEligible
@@ -9594,7 +9638,7 @@ const openConfigModal = () => {
                                 <span className={isOfficial ? 'is-official' : 'is-seasonal'}><CrownOutlined /> {isOfficial ? 'Nhân viên chính thức' : 'Nhân viên thời vụ'}</span>
                                 <div className={`att-sales-bonus__eligibility ${isEligible ? '' : 'is-ineligible'}`}>
                                     <InfoCircleOutlined />
-                                    <span><strong>{isEligible ? 'Đủ điều kiện nhận thưởng' : 'Không thuộc đối tượng áp dụng'}</strong></span>
+                                    <span><strong>{salesDisabled ? 'Đã tắt thưởng tháng này' : isEligible ? 'Đủ điều kiện nhận thưởng' : 'Không thuộc đối tượng áp dụng'}</strong></span>
                                 </div>
                             </div>
                         </div>
@@ -11843,7 +11887,7 @@ const openConfigModal = () => {
                             </Tag>
                         </Tooltip>
                     )}
-                    {showPayrollManagementControls && <Button className="att-btn-config" icon={<SettingOutlined />} onClick={openConfigModal} disabled={isCurrentPeriodLocked}>Cấu hình</Button>}
+                    {showPayrollManagementControls && <Button className="att-btn-config" icon={<SettingOutlined />} onClick={openConfigModal}>Cấu hình</Button>}
                     {showPayrollManagementControls && (isCurrentPeriodLocked ? (
                             <Button
                                 className="att-btn-unlock"
@@ -12240,9 +12284,9 @@ const openConfigModal = () => {
                             onOk: () => {
                                 setPayrollOverrides(prev => {
                                     const next = { ...prev };
-                                    const decisions = prev[overrideKey]?.bonusDecisions;
-                                    if (decisions && Object.keys(decisions).length) {
-                                        next[overrideKey] = { bonusDecisions: decisions };
+                                    const { bonusDecisions, incomeRecipients } = prev[overrideKey] || {};
+                                    if ((bonusDecisions && Object.keys(bonusDecisions).length) || incomeRecipients) {
+                                        next[overrideKey] = { bonusDecisions, incomeRecipients };
                                     } else delete next[overrideKey];
                                     return next;
                                 });
@@ -12794,9 +12838,21 @@ const openConfigModal = () => {
                     size="small"
                     style={{ marginTop: -8 }}
                     items={[
+                        ...(isAdmin ? [{
+                            key: 'income',
+                            label: <span><BarChartOutlined /> Doanh số</span>,
+                            children: configModalOpen && activeConfigTab === 'income' && (
+                                <PayrollIncomeSettingsPanel
+                                    initialPeriod={overviewDateRange[0].format('YYYY-MM')}
+                                    isRecipientVisible={isPayrollIncomeRecipientVisible}
+                                    onSaved={settings => setPayrollOverrides(previous => applyPayrollIncomeSettings(previous, settings))}
+                                />
+                            ),
+                        }] : []),
                         {
                             key: 'packing',
                             label: <span><TeamOutlined /> Hoa hồng đóng gói</span>,
+                            disabled: isCurrentPeriodLocked,
                             children: (
                                 <div className="packing-config-panel" style={{ display: 'flex', flexDirection: 'column', gap: 14, marginTop: 8 }}>
                                     <div className="packing-config-hero">
@@ -12944,6 +13000,7 @@ const openConfigModal = () => {
                         {
                             key: 'rules',
                             label: <span><SettingOutlined /> Quy tắc & Phạt</span>,
+                            disabled: isCurrentPeriodLocked,
                             children: (
                                 <div style={{ display: 'flex', flexDirection: 'column', gap: 16, marginTop: 8 }}>
 

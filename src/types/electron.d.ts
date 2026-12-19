@@ -1565,6 +1565,12 @@ export interface ElectronAPI {
     }) => Promise<{ success: boolean; data?: { payrollOverrides: Record<string, any> }; error?: string }>;
     getPackingIncomeSettings: (data: { periodKey: string }) => ReturnType<ElectronAPI['attendance']['getSalesBonusSettings']>;
     updatePackingIncomeSettings: (data: { periodKey: string; employeeIds: number[]; expectedRevision: string }) => ReturnType<ElectronAPI['attendance']['updateSalesBonusSettings']>;
+    getPayrollIncomeSettings: (data: { periodKey: string }) => Promise<{ success: boolean; data?: PayrollIncomeSettings; error?: string }>;
+    updatePayrollIncomeSettings: (data: {
+      periodKey: string;
+      expectedRevision: string;
+      recipients: Array<Pick<PayrollIncomeRecipient, 'id' | 'packing' | 'sales'>>;
+    }) => ReturnType<ElectronAPI['attendance']['getPayrollIncomeSettings']>;
     getSalesBonusSettings: (data: { periodKey: string }) => Promise<{
       success: boolean;
       data?: { periodKey: string; employees: Array<{ id: number; name: string; username: string }>; employeeIds: number[]; revision: string; payrollOverrides: Record<string, any> };
@@ -1661,6 +1667,7 @@ export interface ElectronAPI {
         override: {
           salesBonusEligible?: boolean;
           packingIncomeEligible?: boolean;
+           incomeRecipients?: { packing?: boolean; sales?: boolean };
           extraShifts?: number;
           extraAdjust?: number;
           adjustNote?: string;
@@ -1673,6 +1680,7 @@ export interface ElectronAPI {
     updatePayrollLock: (data: {
       action: "lock" | "unlock";
       lock?: any;
+       expectedIncomeRecipientsRevision?: string;
       start?: string;
       end?: string;
     }) => Promise<{
@@ -2158,5 +2166,21 @@ declare global {
     electronAPI: ElectronAPI;
   }
 }
+
+export type PayrollIncomeRecipient = {
+  id: number;
+  username: string;
+  name: string;
+  type: 'Official' | 'Seasonal';
+  packing: boolean;
+  sales: boolean;
+};
+
+export type PayrollIncomeSettings = {
+  periodKey: string;
+  employees: PayrollIncomeRecipient[];
+  revision: string;
+  locked: boolean;
+};
 
 export type PayslipConfirmation = { empId: number; username: string; periodKey: string; finalSalary: number; lockedAt: string; confirmedAt: string };

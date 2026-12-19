@@ -74,6 +74,7 @@ const DATA_SAFETY_ALLOWED_CHANNELS = new Set([
   "attendance:updatePayrollOverride",
   "attendance:updateSalesBonusSettings",
   "attendance:updatePackingIncomeSettings",
+  "attendance:updatePayrollIncomeSettings",
   // One bonus line per call, admin-only, rejected for locked months.
   "attendance:updateBonusDecision",
   // An employee confirms their own locked payslip; one keyed record, no other data changes.
@@ -287,7 +288,10 @@ const { saveLeaveStatus } = require("./attendance-leave-status.cjs");
 const { readWorkdayPolicy, dispatchDailyTasks } = require("./attendance-workday-service.cjs");
 const workdayPolicyPromise = import("./attendance-workday-policy.mjs");
 const { updateAttendanceBranches } = require("./attendance-branch-store.cjs");
-const { readSalesBonusSettings, saveSalesBonusSettings, readPackingIncomeSettings, savePackingIncomeSettings } = require("./attendance-sales-bonus-settings.cjs");
+const {
+  readSalesBonusSettings, saveSalesBonusSettings, readPackingIncomeSettings, savePackingIncomeSettings,
+  payrollIncomeSettings, readPayrollIncomeSettings, savePayrollIncomeSettings,
+} = require("./attendance-sales-bonus-settings.cjs");
 const { saveBonusDecision } = require("./attendance-bonus-decisions.cjs");
 const { confirmPayslip, findPayslipReconfirmNotices } = require("./attendance-payslip-confirmations.cjs");
 const { appendShiftCheckLedger, readShiftCheckHistory } = require("./handling-unit-shift-check-ledger.cjs");
@@ -33460,7 +33464,9 @@ ipcMain.handle("attendance:updatePayrollLock", async (event, payload = {}) => {
               await tx.$executeRaw`SET LOCAL statement_timeout = '10000ms'`;
               await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('attendanceData'))`;
               const configRows = await tx.$queryRaw(Prisma.sql`
-                SELECT "id", "value"::jsonb->'lockedPeriods' AS "lockedPeriods"
+                SELECT "id", "value"::jsonb->'lockedPeriods' AS "lockedPeriods",
+                       "value"::jsonb->'employees' AS employees,
+                       "value"::jsonb->'payrollOverrides' AS "payrollOverrides"
                 FROM "AppConfig"
                 WHERE "key" = 'attendanceData'
                 FOR UPDATE
@@ -33481,6 +33487,18 @@ ipcMain.handle("attendance:updatePayrollLock", async (event, payload = {}) => {
               if (action === "lock") {
                 if (lockedPeriods.some(matchesPeriod)) {
                   throw new Error("Kỳ lương này đã được khóa.");
+                }
+                const periodKey = startKey.slice(0, 7);
+                const overrides = configRow?.payrollOverrides || {};
+                const hasOptOut = Object.entries(overrides).some(([key, override]) =>
+                  key.endsWith(`_${periodKey}`)
+                  && (override?.incomeRecipients?.packing === false || override?.incomeRecipients?.sales === false));
+                const expectedRevision = payload.expectedIncomeRecipientsRevision;
+                if (hasOptOut || expectedRevision !== undefined) {
+                  const settings = payrollIncomeSettings(configRow, periodKey);
+                  if (settings.revision !== expectedRevision) {
+                    throw new Error("Cài đặt doanh số chưa đồng bộ. Hãy tải lại Bảng công và chốt lại bằng phiên bản mới.");
+                  }
                 }
                 const snapshotRecord = buildAttendanceLockedSnapshotRecord(
                   normalizedLock,
@@ -33782,6 +33800,39 @@ ipcMain.handle("attendance:updateBonusDecision", async (_event, payload = {}) =>
   }
 });
 
+ipcMain.handle("attendance:getPayrollIncomeSettings", async (_event, payload = {}) => {
+  try {
+    requireRole("admin");
+    if (!prisma) throw new Error("Prisma not available");
+    return { success: true, data: await readPayrollIncomeSettings(getPrismaDirectTx(), payload.periodKey, isAttendanceMonthLocked) };
+  } catch (error) {
+    return { success: false, error: error.message };
+  }
+});
+
+ipcMain.handle("attendance:updatePayrollIncomeSettings", async (_event, payload = {}) => {
+  try {
+    requireRole("admin");
+    if (!prisma) throw new Error("Prisma not available");
+    const actor = { username: currentSession.username };
+    const data = await enqueueAttendanceDataWrite(() => savePayrollIncomeSettings(getPrismaDirectTx(), payload, {
+      actor, isMonthLocked: isAttendanceMonthLocked,
+    }), { priority: true, maxQueueWaitMs: 3000 });
+    if (!data.unchanged) {
+      invalidateAttendanceSnapshotCaches();
+      void logActivity({
+        module: "attendance", action: "UPDATE_PAYROLL_INCOME_RECIPIENTS", severity: "WARNING",
+        recordName: data.periodKey, userName: actor.username,
+        description: `Cập nhật người nhận doanh số tháng ${data.periodKey}`,
+        changes: data.employees.map(({ id, packing, sales }) => ({ id, packing, sales })),
+      }).catch(error => console.warn("Không thể ghi audit cài đặt doanh số:", error.message));
+    }
+    return { success: true, data };
+  } catch (error) {
+    return { success: false, error: error.message };
+  }
+});
+
 ipcMain.handle("attendance:updatePayrollOverride", async (event, payload = {}) => {
   try {
     requireRole("admin");
@@ -33837,8 +33888,11 @@ ipcMain.handle("attendance:updatePayrollOverride", async (event, payload = {}) =
         if (clear) {
           // Reset monetary adjustments without changing the separately
           // administered bonus decisions (Trả / Tạm giữ / Trừ).
-          const decisions = payrollOverrides[overrideKey]?.bonusDecisions;
-          const kept = decisions && typeof decisions === "object" && Object.keys(decisions).length ? { bonusDecisions: decisions } : {};
+          const { bonusDecisions, incomeRecipients } = payrollOverrides[overrideKey] || {};
+          const kept = {
+            ...(bonusDecisions && typeof bonusDecisions === "object" && Object.keys(bonusDecisions).length ? { bonusDecisions } : {}),
+            ...(incomeRecipients && typeof incomeRecipients === "object" ? { incomeRecipients } : {}),
+          };
           if (Object.keys(kept).length) {
             savedOverride = kept;
             payrollOverrides[overrideKey] = savedOverride;

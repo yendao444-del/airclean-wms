@@ -634,6 +634,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
         updateSalesBonusSettings: (data) => ipcRenderer.invoke('attendance:updateSalesBonusSettings', data),
         getPackingIncomeSettings: (data) => ipcRenderer.invoke('attendance:getPackingIncomeSettings', data),
         updatePackingIncomeSettings: (data) => ipcRenderer.invoke('attendance:updatePackingIncomeSettings', data),
+        getPayrollIncomeSettings: (data) => ipcRenderer.invoke('attendance:getPayrollIncomeSettings', data),
+        updatePayrollIncomeSettings: (data) => ipcRenderer.invoke('attendance:updatePayrollIncomeSettings', data),
         updateLeaveStatus: (data) => ipcRenderer.invoke('attendance:updateLeaveStatus', data),
         updateWorkSchedule: (data) => ipcRenderer.invoke('attendance:updateWorkSchedule', data),
         updatePayrollOverride: (data) => ipcRenderer.invoke('attendance:updatePayrollOverride', data),
