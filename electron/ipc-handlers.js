@@ -297,6 +297,7 @@ const { confirmPayslip, findPayslipReconfirmNotices } = require("./attendance-pa
 const { appendShiftCheckLedger, readShiftCheckHistory } = require("./handling-unit-shift-check-ledger.cjs");
 const { saveAttendanceAutosave } = require("./attendance-autosave-store.cjs");
 const { deleteAttendanceFines } = require("./attendance-bulk-delete-fines.cjs");
+const { reconcileOverdueDocumentFines, assertDocumentDateEditable } = require("./return-overdue-fines.cjs");
 const {
   CUTOFF_HOUR: ATTENDANCE_SCHEDULE_CUTOFF_HOUR,
   deadlineFor: attendanceScheduleDeadlineFor,
@@ -678,6 +679,17 @@ async function maintainHandlingUnitShiftFines() {
 }
 setTimeout(() => void maintainHandlingUnitShiftFines().catch((error) => console.warn("Handling-unit shift fines:", error.message)), 95_000);
 setInterval(() => void maintainHandlingUnitShiftFines().catch((error) => console.warn("Handling-unit shift fines:", error.message)), 15 * 60 * 1000);
+
+// Overdue return/refund fines are recorded by any running desktop, not only
+// while an admin has the payroll page open.
+async function maintainOverdueDocumentFines() {
+  if (!prisma) return;
+  const result = await enqueueAttendanceMaintenance("overdue-documents", () => reconcileOverdueDocumentFines(getPrismaDirectTx()));
+  if (result.created.length || result.removed.length) invalidateAttendanceSnapshotCaches();
+  if (result.unknown.length) console.warn(`[Overdue fines] Thiếu giờ hoàn thành, chưa ghi phạt: ${result.unknown.join(", ")}`);
+}
+setTimeout(() => void maintainOverdueDocumentFines().catch((error) => console.warn("Overdue document fines:", error.message)), 45_000);
+setInterval(() => void maintainOverdueDocumentFines().catch((error) => console.warn("Overdue document fines:", error.message)), 15 * 60 * 1000);
 
 // Compensation is limited to exact object keys uploaded by the current IPC
 // call. It cannot delete pre-existing evidence and is safe in data-safety mode.
@@ -28642,6 +28654,7 @@ ipcMain.handle("returns:update", async (event, id, data) => {
       ) {
         throw new Error("Phiếu trả vừa được sửa ở máy khác. Vui lòng tải lại trước khi lưu.");
       }
+      assertDocumentDateEditable(currentSession.role, current.returnDate, data.returnDate);
       return tx.return.update({
         where: { id: returnId },
         data: updateData,
@@ -28663,7 +28676,7 @@ ipcMain.handle("returns:update", async (event, id, data) => {
 
 ipcMain.handle("returns:delete", async (event, id) => {
   try {
-    requireRole("admin", "manager");
+    requireRole("admin");
     if (!prisma) throw new Error("Prisma not available");
     await prisma.return.delete({ where: { id } });
     console.log(`✅ Deleted return #${id}`);
@@ -29004,6 +29017,7 @@ ipcMain.handle("refunds:update", async (event, id, data) => {
       ) {
         throw new Error("Phiếu hoàn vừa được sửa ở máy khác. Vui lòng tải lại trước khi lưu.");
       }
+      assertDocumentDateEditable(currentSession.role, current.refundDate, data.refundDate);
       return tx.refund.update({
         where: { id: refundId },
         data: updateData,
@@ -29079,7 +29093,7 @@ ipcMain.handle("refunds:updateStatus", async (event, payload = {}) => {
 
 ipcMain.handle("refunds:delete", async (event, id) => {
   try {
-    requireRole("admin", "manager");
+    requireRole("admin");
     if (!prisma) throw new Error("Prisma not available");
     await prisma.refund.delete({ where: { id } });
     console.log(`✅ Deleted refund #${id}`);

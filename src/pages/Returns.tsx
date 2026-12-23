@@ -1348,10 +1348,8 @@ export default function ReturnsPage() {
                     },
                 ];
 
-                // Only show delete if:
-                // 1. Not in history OR
-                // 2. In history but user is Admin
-                if (!isHistoryCompleted || isAdmin) {
+                // Deleting a return also removes its overdue deadline.
+                if (isAdmin) {
                     items.push({
                         key: 'delete',
                         label: 'Xóa',
@@ -1579,7 +1577,7 @@ export default function ReturnsPage() {
                             </Dropdown>
                             <Button icon={<CommentOutlined />} onClick={() => setShowInputRows(prev => ({ ...prev, ...Object.fromEntries(selectedRowKeys.map(id => [id, true])) }))}>Thêm ghi chú</Button>
                             <Button icon={<DownloadOutlined />} onClick={handleExportDisplayed}>Xuất danh sách</Button>
-                            <Button danger icon={<DeleteOutlined />} onClick={handleBulkDelete}>Xóa</Button>
+                            {isAdmin && <Button danger icon={<DeleteOutlined />} onClick={handleBulkDelete}>Xóa</Button>}
                             <Button type="text" className="returns-bulk-close" icon={<CloseOutlined />} onClick={() => setSelectedRowKeys([])} aria-label="Bỏ chọn" />
                         </div>
                     )}
@@ -1662,7 +1660,7 @@ export default function ReturnsPage() {
                                 name="complaintDate"
                                 rules={[{ required: true, message: 'Vui lòng chọn ngày!' }]}
                             >
-                                <DatePicker style={{ width: '100%' }} size="large" format="DD/MM/YYYY" />
+                                <DatePicker disabled={Boolean(editingReturn) && !isAdmin} style={{ width: '100%' }} size="large" format="DD/MM/YYYY" />
                             </Form.Item>
                         </div>
 

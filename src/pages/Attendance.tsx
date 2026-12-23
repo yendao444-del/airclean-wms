@@ -6095,60 +6095,8 @@ export default function Attendance() {
         });
     }, [employees, returnOverdueTracking, overviewDateRange, systemUsers]);
 
-    // Reconcile persisted return fines with the working-day schedule. This
-    // removes rows previously created on Sundays/holidays and gives corrected
-    // rows a new ID so they can be created on the next chargeable day.
-    useEffect(() => {
-        if (!isAdmin || !isDbLoaded || employees.length === 0) return;
-        const returnById = new Map(returnOverdueTracking.map(record => [Number(record.id), record]));
-        const invalidFines = extraFines.filter(fine => {
-            if (fine.source !== 'returns_overdue' || !fine.id || !fine.date) return false;
-            const idMatch = String(fine.id).match(/^return-overdue-(\d+)-stage-(\d+)/);
-            if (!idMatch) return false;
-            const record = returnById.get(Number(idMatch[1]));
-            const returnAt = dayjs(record?.complaintDate || record?.returnDate);
-            const fineAt = dayjs(fine.date);
-            if (!returnAt.isValid() || !fineAt.isValid()) return false;
-            return !String(fine.id).includes('-day10-')
-                || !fineAt.isSame(getReturnFineDate(returnAt, Number(idMatch[2])), 'day');
-        });
-        const invalidIds = new Set(invalidFines.map(fine => fine.id).filter(Boolean));
-        const retainedFines = extraFines.filter(fine => !invalidIds.has(fine.id));
-        const existingIds = new Set(retainedFines
-            .filter(fine => fine.source === 'returns_overdue')
-            .map(fine => fine.id)
-            .filter(Boolean));
-        const deletedIds = new Set(getDeletedFineKeys(fineAuditLog));
-        const missing = autoReturnOverdueFines.filter(fine => fine.id && !existingIds.has(fine.id) && !deletedIds.has(fine.id));
-        if (invalidFines.length === 0 && missing.length === 0) return;
-
-        const now = new Date().toLocaleString('vi-VN');
-        const actor = fineAuditActorRef.current;
-        const correctionEntries: FineAuditLog[] = invalidFines.map((fine, index) => ({
-            id: `flog-return-overdue-correction-${fine.id}-${Date.now()}-${index}`,
-            action: 'delete',
-            timestamp: now,
-            changedBy: actor.username,
-            changedByName: actor.displayName,
-            before: fine,
-            note: 'Hệ thống gỡ khoản phạt Trả hàng theo hạn cũ; chính sách mới chỉ phạt sau 10 ngày và không tính Chủ nhật/ngày lễ.',
-        }));
-        const auditEntries: FineAuditLog[] = missing.map(fine => ({
-            id: `flog-return-overdue-${fine.id}`,
-            action: 'create',
-            timestamp: now,
-            changedBy: actor.username,
-            changedByName: actor.displayName,
-            after: fine,
-            note: `Tự động ghi nhận phạt Trả hàng quá hạn: ${fine.detail}`,
-        }));
-        const nextFines = [...retainedFines, ...missing];
-        const nextAuditLog = [...fineAuditLog, ...correctionEntries, ...auditEntries];
-        setExtraFines(nextFines);
-        setFineAuditLog(nextAuditLog);
-        void persistAttendanceSnapshotNow({ extraFines: nextFines, fineAuditLog: nextAuditLog });
-    }, [isAdmin, isDbLoaded, employees.length, autoReturnOverdueFines, extraFines, fineAuditLog, returnOverdueTracking, persistAttendanceSnapshotNow]);
-
+    // The main process records these fines (electron/return-overdue-fines.cjs).
+    // This page only previews stages that have not been saved yet.
     const autoRefundOverdueFines = useMemo(() => {
         return refundOverdueTracking.flatMap((record) => {
             const status = normalizeAttendanceText(record.status || '');
@@ -6186,36 +6134,6 @@ export default function Attendance() {
                 && (!resignationDate || !resignationDate.isValid() || dayjs(fine.date).isBefore(resignationDate, 'day')));
         });
     }, [employees, refundOverdueTracking, overviewDateRange, systemUsers]);
-
-    // Persist each chargeable day as a historical deduction. Completing or
-    // receiving the parcel stops future stages without erasing prior fines.
-    useEffect(() => {
-        if (!isAdmin || !isDbLoaded || employees.length === 0 || autoRefundOverdueFines.length === 0) return;
-        const existingIds = new Set(extraFines
-            .filter(fine => fine.source === 'refunds_overdue')
-            .map(fine => fine.id)
-            .filter(Boolean));
-        const deletedIds = new Set(getDeletedFineKeys(fineAuditLog));
-        const missing = autoRefundOverdueFines.filter(fine => fine.id && !existingIds.has(fine.id) && !deletedIds.has(fine.id));
-        if (missing.length === 0) return;
-
-        const now = new Date().toLocaleString('vi-VN');
-        const actor = fineAuditActorRef.current;
-        const auditEntries: FineAuditLog[] = missing.map(fine => ({
-            id: `flog-refund-overdue-${fine.id}`,
-            action: 'create',
-            timestamp: now,
-            changedBy: actor.username,
-            changedByName: actor.displayName,
-            after: fine,
-            note: `Tự động ghi nhận phạt Hàng hoàn quá hạn: ${fine.detail}`,
-        }));
-        const nextFines = [...extraFines, ...missing];
-        const nextAuditLog = [...fineAuditLog, ...auditEntries];
-        setExtraFines(nextFines);
-        setFineAuditLog(nextAuditLog);
-        void persistAttendanceSnapshotNow({ extraFines: nextFines, fineAuditLog: nextAuditLog });
-    }, [isAdmin, isDbLoaded, employees.length, autoRefundOverdueFines, extraFines, fineAuditLog, persistAttendanceSnapshotNow]);
 
     const autoDeadlineOverdueFines = useMemo(() => {
         const officialEmployees = employees.filter(emp => emp.type === 'Official');
@@ -6447,11 +6365,10 @@ export default function Attendance() {
                     if (!idMatch) return true;
                     const record = returnOverdueTracking.find(item => Number(item.id) === Number(idMatch[1]));
                     const returnAt = dayjs(record?.complaintDate || record?.returnDate);
-                    const fineAt = dayjs(f.date);
+                    // Compare the day stored in the ID: comparing timestamps
+                    // hides valid fines on a PC outside the Vietnam time zone.
                     return !returnAt.isValid()
-                        || !fineAt.isValid()
-                        || (String(f.id).includes('-day10-')
-                            && fineAt.isSame(getReturnFineDate(returnAt, Number(idMatch[2])), 'day'));
+                        || String(f.id) === getReturnFineId(Number(idMatch[1]), returnAt, Number(idMatch[2]));
                 })
                 .filter(f => !f.disabled);
             const vatRows = new Map<string, FineRecord>();

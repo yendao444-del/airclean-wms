@@ -1,5 +1,6 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
 import { useAppData } from '../contexts/AppDataContext';
+import { useAuth } from '../contexts/AuthContext';
 import { usePageHeader } from '../contexts/PageHeaderContext';
 import {
     Card,
@@ -101,6 +102,8 @@ function getRefundItemsForDisplay(items: string): RefundItem[] {
 
 export default function RefundsPage() {
     const { setHeaderExtra, clearHeaderExtra } = usePageHeader();
+    const { user } = useAuth();
+    const isAdmin = user?.role === 'admin';
     const [refunds, setRefunds] = useState<Refund[]>([]);
     const { products } = useAppData();
     const [loading, setLoading] = useState(false);
@@ -1143,14 +1146,17 @@ export default function RefundsPage() {
                         label: 'Sửa',
                         onClick: () => handleEdit(record),
                     },
-                    {
+                ];
+                // Deleting a refund also removes its overdue deadline.
+                if (isAdmin) {
+                    menuItems.push({
                         key: 'delete',
                         icon: <DeleteOutlined />,
                         label: 'Xóa',
                         danger: true,
                         onClick: () => handleDelete(record),
-                    },
-                ];
+                    });
+                }
 
                 // Thêm nút "Đánh dấu mất hàng" cho tất cả trạng thái trừ đã hoàn & đã mất
                 if (record.status !== 'completed' && record.status !== 'lost') {
@@ -1385,7 +1391,7 @@ export default function RefundsPage() {
     useEffect(() => {
         setHeaderExtra(
             <Space wrap className="refunds-heading-actions">
-                {selectedRowKeys.length > 0 && (
+                {isAdmin && selectedRowKeys.length > 0 && (
                     <Button danger icon={<DeleteOutlined />} onClick={handleBulkDelete}>
                         Xóa đã chọn ({selectedRowKeys.length})
                     </Button>
@@ -1934,7 +1940,7 @@ export default function RefundsPage() {
                                 name="refundDate"
                                 rules={[{ required: true, message: 'Vui lòng chọn ngày!' }]}
                             >
-                                <DatePicker getPopupContainer={getRefundsPopupContainer} style={{ width: '100%' }} size="large" format="DD/MM/YYYY" />
+                                <DatePicker disabled={Boolean(editingRefund) && !isAdmin} getPopupContainer={getRefundsPopupContainer} style={{ width: '100%' }} size="large" format="DD/MM/YYYY" />
                             </Form.Item>
                         </div>
 
