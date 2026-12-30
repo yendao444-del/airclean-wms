@@ -3,7 +3,10 @@ const { updateAttendanceBranches } = require('./attendance-branch-store.cjs');
 
 // These branches have dedicated authoritative APIs. In particular, NEVER
 // replace a legacy inline frozen payroll snapshot with its compact projection.
-const PROTECTED_FIELDS = ['employees', 'leaveRecords', 'workSchedules', 'lockedPeriods', 'payrollOverrides', 'fineWaivers', 'payslipConfirmations'];
+const PROTECTED_FIELDS = ['employees', 'leaveRecords', 'workSchedules', 'lockedPeriods', 'payrollOverrides', 'fineWaivers', 'payslipConfirmations',
+  'extraFundTx', 'fundAuditLog'];
+
+const isEmpty = value => value == null || (typeof value === 'object' && Object.keys(value).length === 0);
 
 async function saveAttendanceAutosave(client, incoming, { parsePatches, applyPatches, mergeLedger }) {
   if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
@@ -23,6 +26,13 @@ async function saveAttendanceAutosave(client, incoming, { parsePatches, applyPat
     const next = Object.fromEntries(mutableKeys.map(key => [key, incoming[key]]));
     const ledger = mergeLedger(current, next);
     Object.assign(next, ledger);
+    // These logs only ever grow. An empty incoming log over a stored one means
+    // the screen saved before it finished loading, so keep the stored branches.
+    if ('bonusAuditLog' in next && isEmpty(next.bonusAuditLog) && !isEmpty(stored.bonusAuditLog)) {
+      delete next.bonusAuditLog;
+      delete next.extraBonuses;
+    }
+    if (isEmpty(next.gmailSentLog) && !isEmpty(stored.gmailSentLog)) delete next.gmailSentLog;
     const incomingConfig = next.config;
     const currentConfig = current.config;
     const latestSchedule = config => [...(Array.isArray(config?.scheduleHistory) ? config.scheduleHistory : [])]

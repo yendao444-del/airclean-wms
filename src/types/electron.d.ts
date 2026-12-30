@@ -1640,6 +1640,17 @@ export interface ElectronAPI {
       };
       error?: string;
     }>;
+    saveFundTransaction: (data: {
+      action: "create" | "edit" | "delete";
+      id: string;
+      type?: "in" | "out";
+      note?: string;
+      amount?: number;
+    }) => Promise<{
+      success: boolean;
+      data?: { extraFundTx: any[]; fundAuditLog: any[] };
+      error?: string;
+    }>;
     updateWorkSchedule: (data: {
       empId: number;
       date: string;

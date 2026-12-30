@@ -77,6 +77,8 @@ const DATA_SAFETY_ALLOWED_CHANNELS = new Set([
   "attendance:updatePayrollIncomeSettings",
   // One bonus line per call, admin-only, rejected for locked months.
   "attendance:updateBonusDecision",
+  // One fund transaction per call, merged into the latest stored ledger.
+  "attendance:saveFundTransaction",
   // An employee confirms their own locked payslip; one keyed record, no other data changes.
   "attendance:confirmPayslip",
   "attendance:updatePayrollLock",
@@ -296,6 +298,7 @@ const { saveBonusDecision } = require("./attendance-bonus-decisions.cjs");
 const { confirmPayslip, findPayslipReconfirmNotices } = require("./attendance-payslip-confirmations.cjs");
 const { appendShiftCheckLedger, readShiftCheckHistory } = require("./handling-unit-shift-check-ledger.cjs");
 const { saveAttendanceAutosave } = require("./attendance-autosave-store.cjs");
+const { planFundChange } = require("./attendance-fund.cjs");
 const { deleteAttendanceFines } = require("./attendance-bulk-delete-fines.cjs");
 const { reconcileOverdueDocumentFines, assertDocumentDateEditable } = require("./return-overdue-fines.cjs");
 const {
@@ -32373,6 +32376,35 @@ ipcMain.handle("attendance:updateWorkSchedule", async (_event, payload = {}) => 
     return { success: true, data: result };
   } catch (error) {
     console.error("❌ attendance:updateWorkSchedule error:", error);
+    return { success: false, error: error.message };
+  }
+});
+
+// Managers cannot write attendanceData directly; this narrow API lets them
+// record fund money without exposing payroll configuration.
+ipcMain.handle("attendance:saveFundTransaction", async (_event, payload = {}) => {
+  try {
+    requireRole("admin", "manager");
+    if (!prisma) throw new Error("Prisma not available");
+    const actor = await getCurrentActor();
+    const result = await enqueueAttendanceDataWrite(() => updateAttendanceBranches(
+      getPrismaDirectTx(), ["extraFundTx", "fundAuditLog"],
+      attendanceData => planFundChange(attendanceData, payload, actor),
+    ), { priority: true, maxQueueWaitMs: 15000 });
+    invalidateAttendanceSnapshotCaches();
+    if (!result.unchanged) {
+      void logActivity({
+        module: "attendance",
+        action: "UPDATE_FUND",
+        description: `Quỹ: ${result.detail}`,
+        recordName: String(payload.id || ""),
+        userName: actor.username,
+        severity: "INFO",
+      }).catch((error) => console.warn("Không thể ghi audit quỹ:", error.message));
+    }
+    return { success: true, data: { extraFundTx: result.extraFundTx, fundAuditLog: result.fundAuditLog } };
+  } catch (error) {
+    console.error("❌ attendance:saveFundTransaction error:", error);
     return { success: false, error: error.message };
   }
 });

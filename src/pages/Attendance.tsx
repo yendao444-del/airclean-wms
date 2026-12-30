@@ -4235,6 +4235,9 @@ export default function Attendance() {
     const [extraFundTx, setExtraFundTx] = useState<FundTransaction[]>([]);
     const [fundAuditLog, setFundAuditLog] = useState<FundAuditLog[]>([]);
     const [auditDrawerOpen, setAuditDrawerOpen] = useState(false);
+    const [fundSaving, setFundSaving] = useState(false);
+    const fundSavingRef = useRef(false);
+    const fundDraftIdRef = useRef('');
     const currentFundActorKeys = useMemo(() => {
         return [currentUser, user?.username, user?.fullName]
             .filter(Boolean)
@@ -4680,15 +4683,18 @@ export default function Attendance() {
 
     // 2a. Luôn cập nhật ref khi state thay đổi (không debounce, không ghi DB)
     useEffect(() => {
-        if (!isDbLoaded || employees.length === 0) return;
-        latestSnapshotRef.current = { config, bonusAuditLog, extraBonuses, extraFundTx, fundAuditLog, extraFines, fineOverrides, fineAuditLog, fineWaivers, lockedPeriods, payrollOverrides, gmailSentLog, leaveRecords, workSchedules };
-    }, [config, employees, bonusAuditLog, extraBonuses, extraFundTx, fundAuditLog, extraFines, fineOverrides, fineAuditLog, fineWaivers, lockedPeriods, payrollOverrides, gmailSentLog, leaveRecords, workSchedules, isDbLoaded]);
+        // Only a snapshot confirmed by the DB may ever be flushed back. After a
+        // failed load the state is empty and would erase bonuses and history.
+        if (!isDbLoaded || !isCoreSnapshotReady || employees.length === 0) return;
+        latestSnapshotRef.current = { config, bonusAuditLog, extraBonuses, extraFines, fineOverrides, fineAuditLog, fineWaivers, lockedPeriods, payrollOverrides, gmailSentLog, leaveRecords, workSchedules };
+    }, [config, employees, bonusAuditLog, extraBonuses, extraFines, fineOverrides, fineAuditLog, fineWaivers, lockedPeriods, payrollOverrides, gmailSentLog, leaveRecords, workSchedules, isDbLoaded, isCoreSnapshotReady]);
 
     const mergeAttendanceSnapshotWithDb = useCallback(async (snapshot: Record<string, any>) => {
         const api = (window as any).electronAPI;
         // Employee identities are managed only in Settings > Administration.
         // Never let an open Attendance screen overwrite a newer employee list.
-        const { employees: _ignoredEmployees, ...safeSnapshot } = snapshot;
+        // The fund ledger is written only through saveFundTransaction.
+        const { employees: _ignoredEmployees, extraFundTx: _ignoredFundTx, fundAuditLog: _ignoredFundLog, ...safeSnapshot } = snapshot;
         try {
             const latest = await api.appConfig.get('attendanceData');
             if (!latest?.success) {
@@ -4905,13 +4911,11 @@ export default function Attendance() {
     }, [mergeAttendanceSnapshotWithDb]);
 
     const persistAttendanceSnapshotNow = useCallback(async (patch: Record<string, any>) => {
-        if (!isDbLoaded || employees.length === 0) return false;
+        if (!isDbLoaded || !isCoreSnapshotReady || employees.length === 0) return false;
         const baseSnapshot = latestSnapshotRef.current || {
             config,
             bonusAuditLog,
             extraBonuses,
-            extraFundTx,
-            fundAuditLog,
             extraFines,
             fineOverrides,
             fineAuditLog,
@@ -4931,13 +4935,13 @@ export default function Attendance() {
         } catch (err) {
             console.error('Lỗi lưu nhanh dữ liệu chấm công vào DB:', err);
         }
-    }, [isDbLoaded, employees, config, bonusAuditLog, extraBonuses, extraFundTx, fundAuditLog, extraFines, fineOverrides, fineAuditLog, fineWaivers, lockedPeriods, payrollOverrides, gmailSentLog, leaveRecords, workSchedules, saveAttendanceSnapshot]);
+    }, [isDbLoaded, isCoreSnapshotReady, employees, config, bonusAuditLog, extraBonuses, extraFines, fineOverrides, fineAuditLog, fineWaivers, lockedPeriods, payrollOverrides, gmailSentLog, leaveRecords, workSchedules, saveAttendanceSnapshot]);
 
     // 2b. Lưu tự động khi có thay đổi state với Debounce
     const autoSavePrimedRef = useRef(false);
     useEffect(() => {
         if (isAttendanceUiTest) return;
-        if (!isDbLoaded || !isBackgroundSyncComplete) return; // Chờ đối soát nền để snapshot cũ không ghi đè DB
+        if (!isDbLoaded || !isCoreSnapshotReady || !isBackgroundSyncComplete) return; // Chờ đối soát nền để snapshot cũ không ghi đè DB
         if (employees.length === 0) return; // Chưa có data employees → không ghi đè DB
 
         // The first state transition after the initial snapshot/reconciliation
@@ -4948,7 +4952,7 @@ export default function Attendance() {
             return;
         }
 
-        const snapshot = { config, bonusAuditLog, extraBonuses, extraFundTx, fundAuditLog, extraFines, fineOverrides, fineAuditLog, fineWaivers, lockedPeriods, payrollOverrides, gmailSentLog, leaveRecords, workSchedules };
+        const snapshot = { config, bonusAuditLog, extraBonuses, extraFines, fineOverrides, fineAuditLog, fineWaivers, lockedPeriods, payrollOverrides, gmailSentLog, leaveRecords, workSchedules };
 
         const saveData = async () => {
             try {
@@ -4960,7 +4964,7 @@ export default function Attendance() {
 
         const timer = setTimeout(saveData, 500); // Đợi 500ms thao tác cuối rồi mới save
         return () => clearTimeout(timer);
-    }, [config, employees, bonusAuditLog, extraBonuses, extraFundTx, fundAuditLog, extraFines, fineOverrides, fineAuditLog, fineWaivers, lockedPeriods, payrollOverrides, gmailSentLog, leaveRecords, workSchedules, isAttendanceUiTest, isDbLoaded, isBackgroundSyncComplete, saveAttendanceSnapshot]);
+    }, [config, employees, bonusAuditLog, extraBonuses, extraFines, fineOverrides, fineAuditLog, fineWaivers, lockedPeriods, payrollOverrides, gmailSentLog, leaveRecords, workSchedules, isAttendanceUiTest, isDbLoaded, isCoreSnapshotReady, isBackgroundSyncComplete, saveAttendanceSnapshot]);
 
     // 2c. Flush save khi component unmount (navigate sang tab khác) để tránh mất data
     useEffect(() => {
@@ -8055,82 +8059,62 @@ const openConfigModal = () => {
     };
 
     // === Thêm/Sửa Giao dịch Quỹ handler ===
-    const handleAddFundTx = useCallback(() => {
-        if (checkLocked()) return;
-        const activeType = editingFundTx ? editingFundTx.type : fundModalType;
-        if (!activeType && !editingFundTx) return;
-        if (editingFundTx) {
-            if (!canEditFundTx(editingFundTx)) {
-                message.warning('Giao dịch này đã quá 1 giờ hoặc không thuộc quyền sửa của bạn. Chỉ admin được phép sửa.');
-                return;
-            }
-        } else if (!canCreateFundTx) {
-            message.warning('Bạn không có quyền thêm giao dịch quỹ.');
+    const closeFundModal = () => {
+        setFundModalType(null);
+        setEditingFundTx(null);
+        fundForm.resetFields();
+    };
+
+    const openNewFundModal = (type: 'in' | 'out') => {
+        if (!isCoreSnapshotReady) {
+            message.warning('Chưa tải được dữ liệu quỹ. Vui lòng tải lại bảng công.');
             return;
         }
-        fundForm.validateFields().then(values => {
-            const now = new Date();
-            const ts = now.toLocaleString('vi-VN');
+        fundForm.resetFields();
+        fundForm.setFieldsValue({ person: currentUser || '' });
+        // One ID per opened form, so retrying a save cannot record it twice.
+        fundDraftIdRef.current = `f${Date.now()}`;
+        setEditingFundTx(null);
+        setFundModalType(type);
+    };
 
-            if (editingFundTx) {
-                // === EDIT MODE ===
-                const oldTx = editingFundTx;
-                const updatedTx: FundTransaction = {
-                    ...oldTx,
-                    note: values.note,
-                    amount: values.amount,
-                    person: values.person,
-                    updatedAt: now.toISOString(),
-                    updatedBy: user?.username || currentUser || 'System',
-                };
-                // Ghi audit log
-                const changes: string[] = [];
-                if (oldTx.note !== values.note) changes.push(`Nội dung: "${oldTx.note}" → "${values.note}"`);
-                if (oldTx.amount !== values.amount) changes.push(`Số tiền: ${fmt(oldTx.amount)} → ${fmt(values.amount)}`);
-                if (oldTx.person !== values.person) changes.push(`Người TH: "${oldTx.person}" → "${values.person}"`);
+    // Chỉ báo thành công sau khi DB xác nhận đã lưu.
+    const saveFundTransaction = async (data: Parameters<typeof window.electronAPI.attendance.saveFundTransaction>[0]) => {
+        if (fundSavingRef.current) return false;
+        fundSavingRef.current = true;
+        setFundSaving(true);
+        try {
+            const result = await window.electronAPI.attendance.saveFundTransaction(data);
+            if (!result?.success || !result.data) throw new Error(result?.error || 'Không lưu được giao dịch quỹ.');
+            setExtraFundTx(result.data.extraFundTx);
+            setFundAuditLog(result.data.fundAuditLog);
+            attendanceInitialDataCache = null;
+            return true;
+        } catch (error) {
+            message.error(`CHƯA LƯU: ${error instanceof Error ? error.message : 'Không lưu được giao dịch quỹ.'}`);
+            return false;
+        } finally {
+            fundSavingRef.current = false;
+            setFundSaving(false);
+        }
+    };
 
-                setFundAuditLog(prev => [{
-                    timestamp: ts,
-                    action: 'edit',
-                    txId: oldTx.id,
-                    detail: changes.length > 0 ? changes.join(' | ') : 'Không đổi',
-                    oldData: { note: oldTx.note, amount: oldTx.amount, person: oldTx.person },
-                    newData: { note: values.note, amount: values.amount, person: values.person },
-                }, ...prev]);
-
-                // Cập nhật data
-                setExtraFundTx(prev => prev.map(t => t.id === oldTx.id ? updatedTx : t));
-                setEditingFundTx(null);
-                message.success('Đã cập nhật giao dịch + ghi lịch sử!');
-            } else {
-                // === CREATE MODE ===
-                const newId = `f${Date.now()}`;
-                const newTx: FundTransaction = {
-                    id: newId,
-                    date: now.toLocaleDateString('vi-VN'),
-                    createdAt: now.toISOString(),
-                    createdBy: user?.username || currentUser || 'System',
-                    note: values.note,
-                    type: activeType!,
-                    amount: values.amount,
-                    person: values.person,
-                };
-                setExtraFundTx(prev => [...prev, newTx]);
-                setFundAuditLog(prev => [{
-                    timestamp: ts,
-                    action: 'create',
-                    txId: newId,
-                    detail: `${activeType === 'in' ? 'Thu' : 'Chi'} ${fmt(values.amount)} — ${values.note}`,
-                }, ...prev]);
-                setFundModalType(null);
-                message.success(`Đã ${activeType === 'in' ? 'thu' : 'chi'} ${fmt(values.amount)} thành công!`);
-            }
-            fundForm.resetFields();
-        });
-    }, [canCreateFundTx, canEditFundTx, currentUser, editingFundTx, fundForm, fundModalType, user?.username]);
+    const handleAddFundTx = async () => {
+        if (checkLocked() || !fundModalType) return;
+        const values = await fundForm.validateFields().catch(() => null);
+        if (!values) return;
+        const saved = await saveFundTransaction(editingFundTx
+            ? { action: 'edit', id: editingFundTx.id, note: values.note, amount: values.amount }
+            : { action: 'create', id: fundDraftIdRef.current, type: fundModalType, note: values.note, amount: values.amount });
+        if (!saved) return;
+        message.success(editingFundTx
+            ? 'Đã cập nhật giao dịch + ghi lịch sử!'
+            : `Đã ${fundModalType === 'in' ? 'thu' : 'chi'} ${fmt(values.amount)} thành công!`);
+        closeFundModal();
+    };
 
     // === Xóa Giao dịch Quỹ (có audit) ===
-    const handleDeleteFundTx = useCallback((tx: FundTransaction) => {
+    const handleDeleteFundTx = (tx: FundTransaction) => {
         if (checkLocked()) return;
         if (!canEditFundTx(tx)) {
             message.warning('Giao dịch này đã quá 1 giờ hoặc không thuộc quyền xóa của bạn. Chỉ admin được phép xóa.');
@@ -8153,20 +8137,13 @@ const openConfigModal = () => {
             okText: 'Xóa vĩnh viễn',
             cancelText: 'Hủy',
             okType: 'danger' as const,
-            onOk: () => {
-                const ts = new Date().toLocaleString('vi-VN');
-                setFundAuditLog(prev => [{
-                    timestamp: ts,
-                    action: 'delete',
-                    txId: tx.id,
-                    detail: `Đã xóa: ${tx.type === 'in' ? 'Thu' : 'Chi'} ${fmt(tx.amount)} — "${tx.note}" (${tx.person}, ${tx.date})`,
-                    oldData: { note: tx.note, amount: tx.amount, person: tx.person, type: tx.type },
-                }, ...prev]);
-                setExtraFundTx(prev => prev.filter(t => t.id !== tx.id));
-                message.success('Xóa thành công + đã ghi lịch sử!');
+            onOk: async () => {
+                if (await saveFundTransaction({ action: 'delete', id: tx.id })) {
+                    message.success('Xóa thành công + đã ghi lịch sử!');
+                }
             },
         });
-    }, [canEditFundTx]);
+    };
 
     // === Mở modal sửa ===
     const handleEditFundTx = useCallback((tx: FundTransaction) => {
@@ -11464,8 +11441,8 @@ const openConfigModal = () => {
                             {canCreateFundTx && (
                                 <Dropdown menu={{
                                     items: [
-                                        { key: 'in', label: <span style={{ color: '#00ab56', fontWeight: 700 }}>💰 Thu vào quỹ</span>, onClick: () => { fundForm.resetFields(); fundForm.setFieldsValue({ person: currentUser || '' }); setEditingFundTx(null); setFundModalType('in'); } },
-                                        { key: 'out', label: <span style={{ color: '#ff4d4f', fontWeight: 700 }}>💸 Chi ra từ quỹ</span>, onClick: () => { fundForm.resetFields(); fundForm.setFieldsValue({ person: currentUser || '' }); setEditingFundTx(null); setFundModalType('out'); } },
+                                        { key: 'in', label: <span style={{ color: '#00ab56', fontWeight: 700 }}>💰 Thu vào quỹ</span>, onClick: () => openNewFundModal('in') },
+                                        { key: 'out', label: <span style={{ color: '#ff4d4f', fontWeight: 700 }}>💸 Chi ra từ quỹ</span>, onClick: () => openNewFundModal('out') },
                                     ],
                                 }}>
                                     <Button type="primary" style={{ background: '#722ed1', borderColor: '#722ed1', fontWeight: 700 }} icon={<PlusOutlined />}>
@@ -13240,8 +13217,9 @@ const openConfigModal = () => {
                     </div>
                 }
                 open={!!fundModalType}
-                onCancel={() => { setFundModalType(null); fundForm.resetFields(); }}
+                onCancel={closeFundModal}
                 onOk={handleAddFundTx}
+                confirmLoading={fundSaving}
                 okText={fundModalType === 'in' ? '✅ Xác nhận Thu' : '✅ Xác nhận Chi'}
                 cancelText="Hủy"
                 okButtonProps={{
